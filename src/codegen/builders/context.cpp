@@ -192,7 +192,10 @@ bool BuilderContext::emit_inline_helper(const FunctionNode& helper) {
     return false;
 
   const std::string text = helper.emitCpp(emitCtx);
-  const std::string head = fmt::format("DEFINE_REX_FUNC({}) {{\n\tREX_FUNC_PROLOGUE();\n",
+  const std::string head = fmt::format("{}({}) {{\n\tREX_FUNC_PROLOGUE();\n",
+                                       text.starts_with("DEFINE_REX_FUNC_FINAL(")
+                                           ? "DEFINE_REX_FUNC_FINAL"
+                                           : "DEFINE_REX_FUNC",
                                        helper.name());
   static constexpr std::string_view kTail = "\treturn;\n}\n\n";
   if (text.compare(0, head.size(), head) != 0 || text.size() < head.size() + kTail.size() ||

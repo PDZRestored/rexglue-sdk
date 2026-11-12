@@ -87,7 +87,14 @@ extern PPCFuncMapping PPCFuncMappings[];
 #endif
 #endif
 
-//=============================================================================
+{% if config_flags.direct_calls %}// direct_calls: a function nothing replaces. `name` is a strong alias of its body, so a hook that
+// defines `name` as well fails the link (duplicate symbol) instead of being skipped by the callers
+// that call __imp__name directly.
+#define DEFINE_REX_FUNC_FINAL(name)                                  \
+  __attribute__((alias("__imp__" #name))) extern "C" REX_FUNC(name); \
+  REX_EXTERN(__imp__##name)
+
+{% endif %}//=============================================================================
 // Function Prologue
 //=============================================================================
 

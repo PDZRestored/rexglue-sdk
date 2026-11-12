@@ -94,6 +94,7 @@ nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
       {"local_registers_verify", cfg.localRegisters && cfg.localRegistersVerify},
       {"iso_volatile", cfg.isoVolatile},
       {"phys_offset_branch", cfg.physOffsetBranch},
+      {"direct_calls", cfg.directCalls},
   };
 
   return {

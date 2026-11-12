@@ -841,6 +841,50 @@ std::string ShadowRewrite(std::string_view body) {
 std::string InstrumentReal(std::string_view body) { return lv::InstrumentReal(body); }
 std::string ShadowRewrite(std::string_view body) { return lv::ShadowRewrite(body); }
 
+// direct_calls: is `name` a generated function that keeps its own body for every caller (not in
+// replaced_functions)? Only the names the generator itself makes up: sub_XXXXXXXX and the register
+// save / restore helpers.
+bool IsFinalFunctionName(const RecompilerConfig& cfg, std::string_view name) {
+  if (!cfg.directCalls)
+    return false;
+  bool generated = false;
+  if (name.size() == 12 && name.starts_with("sub_")) {
+    generated = true;
+    for (char c : name.substr(4))
+      generated = generated && (std::isdigit(static_cast<unsigned char>(c)) || (c >= 'A' && c <= 'F'));
+  } else if (name.starts_with("__save") || name.starts_with("__rest")) {
+    generated = true;
+  }
+  return generated && !cfg.replacedFunctions.contains(std::string(name));
+}
+
+// direct_calls: "name(ctx, base);" on its own line becomes "__imp__name(ctx, base);" for a final
+// function (the per-file header declares name and __imp__name together, so nothing else changes).
+void DirectCalls(std::string& body, const RecompilerConfig& cfg) {
+  std::string out;
+  out.reserve(body.size() + body.size() / 64);
+  size_t pos = 0;
+  while (pos < body.size()) {
+    size_t eol = body.find('\n', pos);
+    if (eol == std::string::npos)
+      eol = body.size();
+    std::string_view line(body.data() + pos, eol - pos);
+    std::string_view ind = lv::Indent(line);
+    std::string_view callee = lv::DirectCallee(line.substr(ind.size()));
+    if (!callee.empty() && IsFinalFunctionName(cfg, callee)) {
+      out += ind;
+      out += "__imp__";
+      out += line.substr(ind.size());
+    } else {
+      out += line;
+    }
+    if (eol < body.size())
+      out += '\n';
+    pos = eol + 1;
+  }
+  body = std::move(out);
+}
+
 // iso_volatile: the guest accesses the builders emit without `volatile` (vector loads / stores,
 // dcbz, the lwarx / ldarx read) become volatile accesses too (REX_LOAD_V128 / REX_STORE_V128 /
 // REX_ZERO_GUEST in the generated header), so with standard volatile semantics every guest memory
@@ -887,7 +931,9 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
     }
 
     emit_println(out, "// STUB: Function at 0x{:08X} has no discovered code blocks", base());
-    emit_println(out, "DEFINE_REX_FUNC({}) {{", name);
+    emit_println(out, "{}({}) {{",
+                 IsFinalFunctionName(ctx.config, name) ? "DEFINE_REX_FUNC_FINAL" : "DEFINE_REX_FUNC",
+                 name);
     emit_println(out, "\tREX_FUNC_PROLOGUE();");
     emit_println(out, "}}\n");
     return out;
@@ -998,8 +1044,11 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
     name = fmt::format("sub_{:08X}", base());
   }
 
-  // Function signature with weak/alias pattern
-  emit_println(out, "DEFINE_REX_FUNC({}) {{", name);
+  // Function signature with weak/alias pattern (direct_calls: a strong alias for a function
+  // nothing replaces)
+  emit_println(out, "{}({}) {{",
+               IsFinalFunctionName(ctx.config, name) ? "DEFINE_REX_FUNC_FINAL" : "DEFINE_REX_FUNC",
+               name);
   emit_println(out, "\tREX_FUNC_PROLOGUE();");
 
   // --- Second pass: emit instruction code ---
@@ -1162,6 +1211,10 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
   } else {
     emit_println(body, "}}\n");
   }
+
+  // --- direct_calls: calls to functions nothing replaces go straight to their bodies ---
+  if (ctx.config.directCalls)
+    DirectCalls(body, ctx.config);
 
   // --- iso_volatile: every guest access volatile (see OrderGuestAccesses) ---
   if (ctx.config.isoVolatile && !OrderGuestAccesses(body)) {

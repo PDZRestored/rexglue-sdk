@@ -130,6 +130,14 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
             "iso_volatile");
   MergeBool(cfg.physOffsetBranch, toml["phys_offset_branch"].value_or(false),
             hasBool("phys_offset_branch"), "phys_offset_branch");
+  MergeBool(cfg.directCalls, toml["direct_calls"].value_or(false), hasBool("direct_calls"),
+            "direct_calls");
+  if (auto* arr = toml["replaced_functions"].as_array()) {
+    for (const auto& el : *arr) {
+      if (auto n = el.value<std::string>())
+        cfg.replacedFunctions.insert(*n);
+    }
+  }
   if (auto v = toml["local_registers_max_work"].value<int64_t>()) {
     cfg.localRegistersMaxWork = static_cast<uint32_t>(*v);
   }

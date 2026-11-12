@@ -138,6 +138,14 @@ struct RecompilerConfig {
   /// applied on a separate, unlikely path (compare + branch) instead of being computed for every
   /// access (compare, set, shift, add). Same host address for every guest address.
   bool physOffsetBranch = false;
+  /// direct_calls: a generated function that nothing replaces (no hook, no SDK implementation: its
+  /// name is not in replaced_functions) is defined with a strong alias (DEFINE_REX_FUNC_FINAL)
+  /// instead of the weak, replaceable one, and calls to it go straight to its body
+  /// (__imp__name), so the optimiser may inline them. A hook written later for such a function
+  /// is a duplicate symbol at link time, never a silently skipped hook.
+  bool directCalls = false;
+  /// replaced_functions: names (sub_XXXXXXXX, __savegprlr_N ...) that a hook or the SDK defines.
+  std::unordered_set<std::string> replacedFunctions;
 
   // === Analysis tuning (optional) ===
   uint32_t maxJumpExtension = 65536;  ///< Max bytes to extend function for jump table targets
