@@ -92,6 +92,8 @@ nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
       {"stack_direct_access", cfg.stackDirectAccess},
       {"stack_direct_access_verify", cfg.stackDirectAccessVerify},
       {"local_registers_verify", cfg.localRegisters && cfg.localRegistersVerify},
+      {"iso_volatile", cfg.isoVolatile},
+      {"phys_offset_branch", cfg.physOffsetBranch},
   };
 
   return {

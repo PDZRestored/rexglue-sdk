@@ -126,6 +126,18 @@ struct RecompilerConfig {
   /// local_registers_verify: proof builds. Each localized function's __imp__ is its ctx-only body,
   /// instrumented, with the localized body beside it as a lockstep shadow (rex/ppc/lockstep.h).
   bool localRegistersVerify = false;
+  /// iso_volatile: the generated code is built with standard (ISO) volatile semantics
+  /// (-fno-ms-volatile; the project's CMake adds the flag when this is on) instead of clang's
+  /// Windows default, where every volatile load / store is an atomic acquire / release access that
+  /// the optimiser treats as touching all memory (so the guest registers in ctx are written back
+  /// and re-read around every guest memory access). The guest accesses the builders emit without
+  /// volatile (vector loads / stores, dcbz, the lwarx read) become volatile too, so each function
+  /// still makes exactly the same guest memory accesses in the same order.
+  bool isoVolatile = false;
+  /// phys_offset_branch: the +0x1000 host offset of the 0xE0000000 view (REX_PHYS_HOST_OFFSET) is
+  /// applied on a separate, unlikely path (compare + branch) instead of being computed for every
+  /// access (compare, set, shift, add). Same host address for every guest address.
+  bool physOffsetBranch = false;
 
   // === Analysis tuning (optional) ===
   uint32_t maxJumpExtension = 65536;  ///< Max bytes to extend function for jump table targets

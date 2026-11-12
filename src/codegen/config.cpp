@@ -126,6 +126,10 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
             hasBool("local_registers"), "local_registers");
   MergeBool(cfg.localRegistersVerify, toml["local_registers_verify"].value_or(false),
             hasBool("local_registers_verify"), "local_registers_verify");
+  MergeBool(cfg.isoVolatile, toml["iso_volatile"].value_or(false), hasBool("iso_volatile"),
+            "iso_volatile");
+  MergeBool(cfg.physOffsetBranch, toml["phys_offset_branch"].value_or(false),
+            hasBool("phys_offset_branch"), "phys_offset_branch");
   if (auto v = toml["local_registers_max_work"].value<int64_t>()) {
     cfg.localRegistersMaxWork = static_cast<uint32_t>(*v);
   }

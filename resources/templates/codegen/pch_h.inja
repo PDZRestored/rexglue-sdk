@@ -133,7 +133,41 @@ extern PPCFuncMapping PPCFuncMappings[];
 
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
 
-#define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
+{% if config_flags.iso_volatile %}// iso_volatile: this code is built with standard volatile semantics (-fno-ms-volatile, added by
+// the project's CMake from the same option): a volatile guest access is a plain load / store that
+// keeps its count and order, not clang's Windows default of an atomic acquire / release access.
+#ifndef REX_ISO_VOLATILE_FLAG
+#error iso_volatile is on in the codegen options but the build does not pass -fno-ms-volatile -DREX_ISO_VOLATILE_FLAG=1
+#endif
+
+{% endif %}{% if config_flags.phys_offset_branch %}// phys_offset_branch: the 0xE0000000 view's +0x1000 on its own unlikely path. One access either
+// way, to the same host address as base + x + REX_PHYS_HOST_OFFSET(x).
+template <typename T>
+static inline __attribute__((always_inline)) T rex_guest_load(u8* base, u32 addr) {
+  if (addr >= 0xE0000000u) [[unlikely]]
+    return *(volatile T*)(base + addr + 0x1000u);
+  return *(volatile T*)(base + addr);
+}
+template <typename T>
+static inline __attribute__((always_inline)) void rex_guest_store(u8* base, u32 addr, T value) {
+  if (addr >= 0xE0000000u) [[unlikely]] {
+    *(volatile T*)(base + addr + 0x1000u) = value;
+    return;
+  }
+  *(volatile T*)(base + addr) = value;
+}
+#define REX_LOAD_U8(x) rex_guest_load<u8>(base, (u32)(x))
+#define REX_LOAD_U16(x) __builtin_bswap16(rex_guest_load<u16>(base, (u32)(x)))
+#define REX_LOAD_U32(x) __builtin_bswap32(rex_guest_load<u32>(base, (u32)(x)))
+#define REX_LOAD_U64(x) __builtin_bswap64(rex_guest_load<u64>(base, (u32)(x)))
+#define REX_LOAD_STRING(x, len) \
+  std::string_view(reinterpret_cast<const char*>(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)), (len))
+
+#define REX_STORE_U8(x, y)  rex_guest_store<u8>(base, (u32)(x), (y))
+#define REX_STORE_U16(x, y) rex_guest_store<u16>(base, (u32)(x), __builtin_bswap16(y))
+#define REX_STORE_U32(x, y) rex_guest_store<u32>(base, (u32)(x), __builtin_bswap32(y))
+#define REX_STORE_U64(x, y) rex_guest_store<u64>(base, (u32)(x), __builtin_bswap64(y))
+{% else %}#define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U32(x) __builtin_bswap32(*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U64(x) __builtin_bswap64(*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
@@ -144,8 +178,25 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_STORE_U16(x, y) (*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap16(y))
 #define REX_STORE_U32(x, y) (*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
 #define REX_STORE_U64(x, y) (*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+{% endif %}
+{% if config_flags.iso_volatile %}// iso_volatile: the 16-byte vector loads / stores and dcbz as volatile accesses (the builders'
+// simde_mm_load_si128 / simde_mm_store_si128 / memset on REX_RAW_ADDR are rewritten to these).
+{% if config_flags.phys_offset_branch %}#define REX_LOAD_V128(x) rex_guest_load<simde__m128i>(base, (u32)(x))
+#define REX_STORE_V128(x, y) rex_guest_store<simde__m128i>(base, (u32)(x), (y))
+{% else %}#define REX_LOAD_V128(x) (*(volatile simde__m128i*)REX_RAW_ADDR(x))
+#define REX_STORE_V128(x, y) (*(volatile simde__m128i*)REX_RAW_ADDR(x) = (y))
+{% endif %}static inline __attribute__((always_inline)) void rex_guest_zero128(u8* host) {
+  volatile simde__m128i* p = (volatile simde__m128i*)host;
+  for (int i = 0; i < 8; ++i)
+    p[i] = simde_mm_setzero_si128();
+}
+#define REX_ZERO_GUEST(x, value, size)                                                      \
+  do {                                                                                      \
+    static_assert((value) == 0 && (size) == 128, "REX_ZERO_GUEST is dcbz: 128 zero bytes"); \
+    rex_guest_zero128(REX_RAW_ADDR(x));                                                     \
+  } while (0)
 
-{% if config_flags.stack_direct_access %}// stack_direct_access: r1-based D-form loads / stores. Guest stacks are in 0x70000000-0x7F000000,
+{% endif %}{% if config_flags.stack_direct_access %}// stack_direct_access: r1-based D-form loads / stores. Guest stacks are in 0x70000000-0x7F000000,
 // below the 0xE0000000 view, so these skip REX_PHYS_HOST_OFFSET.
 {% if config_flags.stack_direct_access_verify %}extern "C" void rex_codegen_stack_fault(u32 addr);
 #define REX_STACK_ADDR(x) \

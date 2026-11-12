@@ -841,6 +841,29 @@ std::string ShadowRewrite(std::string_view body) {
 std::string InstrumentReal(std::string_view body) { return lv::InstrumentReal(body); }
 std::string ShadowRewrite(std::string_view body) { return lv::ShadowRewrite(body); }
 
+// iso_volatile: the guest accesses the builders emit without `volatile` (vector loads / stores,
+// dcbz, the lwarx / ldarx read) become volatile accesses too (REX_LOAD_V128 / REX_STORE_V128 /
+// REX_ZERO_GUEST in the generated header), so with standard volatile semantics every guest memory
+// access of the function keeps its count and its order. False when a raw access is left that has
+// no volatile form (the function then cannot be built in this mode).
+bool OrderGuestAccesses(std::string& body) {
+  lv::ReplaceAll(body, "simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(", "REX_STORE_V128((");
+  lv::ReplaceAll(body, "simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(", "REX_LOAD_V128((");
+  lv::ReplaceAll(body, "memset((void*)REX_RAW_ADDR(", "REX_ZERO_GUEST((");
+  lv::ReplaceAll(body, "*(uint32_t*)REX_RAW_ADDR(", "*(volatile uint32_t*)REX_RAW_ADDR(");
+  lv::ReplaceAll(body, "*(uint64_t*)REX_RAW_ADDR(", "*(volatile uint64_t*)REX_RAW_ADDR(");
+  // What may remain: the volatile reads above and the stwcx. / stdcx. compare-exchange (atomic).
+  for (size_t pos = 0; (pos = body.find("REX_RAW_ADDR(", pos)) != std::string::npos; pos += 13) {
+    const std::string_view before = std::string_view(body).substr(0, pos);
+    if (before.ends_with("*(volatile uint32_t*)") || before.ends_with("*(volatile uint64_t*)") ||
+        before.ends_with("reinterpret_cast<std::atomic<uint32_t>*>(") ||
+        before.ends_with("reinterpret_cast<std::atomic<uint64_t>*>("))
+      continue;
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
@@ -1138,6 +1161,14 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
     emit_println(body, "\t}}\n");
   } else {
     emit_println(body, "}}\n");
+  }
+
+  // --- iso_volatile: every guest access volatile (see OrderGuestAccesses) ---
+  if (ctx.config.isoVolatile && !OrderGuestAccesses(body)) {
+    REXCODEGEN_ERROR("iso_volatile: 0x{:08X} has a guest access with no volatile form",
+                     static_cast<uint32_t>(base()));
+    allRecompiled = false;
+    body += "#error iso_volatile: a guest access above has no volatile form\n";  // never built silently
   }
 
   // --- local_registers: the guest registers as C++ locals (stage 2) ---

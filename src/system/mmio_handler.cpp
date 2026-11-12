@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -425,6 +426,17 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
 
   auto rip = ex->pc();
   auto p = reinterpret_cast<const uint8_t*>(rip);
+  {
+    // How often an MMIO register is reached through the fault path (an access the recompiler did
+    // not see as MMIO), and from where: the first 16 and then every power of two.
+    static std::atomic<uint32_t> fault_path_hits{0};
+    const uint32_t n = ++fault_path_hits;
+    if (n <= 16 || (n & (n - 1)) == 0) {
+      REXLOG_INFO("MMIO fault path: {} of guest 0x{:08X} at host {:p} ({} so far)",
+                  is_write ? "store" : "load", fault_guest_virtual_address,
+                  static_cast<const void*>(p), n);
+    }
+  }
   DecodedLoadStore decoded_load_store;
   if (!TryDecodeLoadStore(p, decoded_load_store)) {
     REXLOG_ERROR("Unable to decode MMIO load or store instruction at {:p}",
