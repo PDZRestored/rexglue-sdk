@@ -140,12 +140,11 @@ extern PPCFuncMapping PPCFuncMappings[];
 
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
 
-{% if config_flags.iso_volatile %}// iso_volatile: this code is built with standard volatile semantics (-fno-ms-volatile, added by
-// the project's CMake from the same option): a volatile guest access is a plain load / store that
-// keeps its count and order, not clang's Windows default of an atomic acquire / release access.
-#ifndef REX_ISO_VOLATILE_FLAG
-#error iso_volatile is on in the codegen options but the build does not pass -fno-ms-volatile -DREX_ISO_VOLATILE_FLAG=1
-#endif
+{% if config_flags.iso_volatile %}// iso_volatile: the generated code is built with standard volatile semantics (-fno-ms-volatile, added
+// by the project's CMake from the same option, with REX_ISO_VOLATILE_FLAG): a volatile guest access is
+// a plain load / store that keeps its count and order, not clang's Windows default of an atomic
+// acquire / release access. Other sources that include this header (hooks, lifted functions) are
+// built without the flag: their accesses keep clang's default, which is the stricter of the two.
 
 {% endif %}{% if config_flags.phys_offset_branch %}// phys_offset_branch: the 0xE0000000 view's +0x1000 on its own unlikely path. One access either
 // way, to the same host address as base + x + REX_PHYS_HOST_OFFSET(x).
