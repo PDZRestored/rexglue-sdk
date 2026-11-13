@@ -758,13 +758,25 @@ void MnkInputDriver::QueueMouseCaptureUpdate(bool should_capture) {
   if (!mouse_capture_update_queued_.compare_exchange_strong(already_queued, true)) {
     return;
   }
-  std::lock_guard lock(state_mutex_);
-  if (!attached_window_) {
+  // The app context (it outlives the window) is taken under state_mutex_ and
+  // the mutex is released before the deferred call: posting to the UI thread
+  // takes the windowing library's event lock, and the UI thread can hold that
+  // lock while it waits for state_mutex_ (window close -> OnLostFocus).
+  // Holding both here could leave the process alive for ever after the window
+  // had closed.
+  rex::ui::WindowedAppContext* app_context = nullptr;
+  {
+    std::lock_guard lock(state_mutex_);
+    if (attached_window_) {
+      app_context = &attached_window_->app_context();
+    }
+  }
+  if (!app_context) {
     mouse_capture_update_queued_.store(false, std::memory_order_relaxed);
     return;
   }
   // Deferred, not CallInUIThread: running inline would re-enter state_mutex_.
-  attached_window_->app_context().CallInUIThreadDeferred([this] {
+  app_context->CallInUIThreadDeferred([this] {
     mouse_capture_update_queued_.store(false, std::memory_order_relaxed);
     ApplyMouseCaptureFromUIThread();
   });
