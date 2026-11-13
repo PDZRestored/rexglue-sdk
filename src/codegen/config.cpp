@@ -132,6 +132,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
             hasBool("phys_offset_branch"), "phys_offset_branch");
   MergeBool(cfg.directCalls, toml["direct_calls"].value_or(false), hasBool("direct_calls"),
             "direct_calls");
+  MergeBool(cfg.prefetchHints, toml["prefetch_hints"].value_or(false), hasBool("prefetch_hints"),
+            "prefetch_hints");
   if (auto* arr = toml["replaced_functions"].as_array()) {
     for (const auto& el : *arr) {
       if (auto n = el.value<std::string>())

@@ -159,15 +159,26 @@ bool build_dcbf(BuilderContext& ctx) {
   return true;
 }
 
+// prefetch_hints: the guest's prefetch as a host prefetch of the same 128-byte line (two 64-byte
+// host lines). No register or memory changes; a prefetch never faults.
+static void emitPrefetchHint(BuilderContext& ctx) {
+  ctx.print("	REX_PREFETCH(");
+  if (ctx.insn.operands[0] != 0)
+    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[0]));
+  ctx.println("{}.u32);", ctx.r(ctx.insn.operands[1]));
+}
+
 bool build_dcbt(BuilderContext& ctx) {
   // Hint instruction, prefetch has no semantic effect
-  (void)ctx;
+  if (ctx.config().prefetchHints)
+    emitPrefetchHint(ctx);
   return true;
 }
 
 bool build_dcbtst(BuilderContext& ctx) {
   // Hint instruction, prefetch-for-store has no semantic effect
-  (void)ctx;
+  if (ctx.config().prefetchHints)
+    emitPrefetchHint(ctx);
   return true;
 }
 

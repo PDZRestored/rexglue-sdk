@@ -95,6 +95,7 @@ nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
       {"iso_volatile", cfg.isoVolatile},
       {"phys_offset_branch", cfg.physOffsetBranch},
       {"direct_calls", cfg.directCalls},
+      {"prefetch_hints", cfg.prefetchHints},
   };
 
   return {

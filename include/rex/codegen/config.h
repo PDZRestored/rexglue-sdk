@@ -144,6 +144,10 @@ struct RecompilerConfig {
   /// (__imp__name), so the optimiser may inline them. A hook written later for such a function
   /// is a duplicate symbol at link time, never a silently skipped hook.
   bool directCalls = false;
+  /// prefetch_hints: dcbt / dcbtst (the guest's cache prefetch hints, dropped otherwise) become host
+  /// prefetches of the same 128-byte guest line. A prefetch changes no register and no memory and
+  /// never faults.
+  bool prefetchHints = false;
   /// replaced_functions: names (sub_XXXXXXXX, __savegprlr_N ...) that a hook or the SDK defines.
   std::unordered_set<std::string> replacedFunctions;
 

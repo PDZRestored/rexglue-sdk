@@ -218,6 +218,15 @@ static inline __attribute__((always_inline)) void rex_guest_store(u8* base, u32 
 #define REX_SSTORE_U32(x, y) (*(volatile u32*)REX_STACK_ADDR(x) = __builtin_bswap32(y))
 #define REX_SSTORE_U64(x, y) (*(volatile u64*)REX_STACK_ADDR(x) = __builtin_bswap64(y))
 
+{% endif %}{% if config_flags.prefetch_hints %}// prefetch_hints: dcbt / dcbtst as host prefetches of the guest's 128-byte line.
+#define REX_PREFETCH(x)                                           \
+  do {                                                            \
+    const u32 rex_pf_ = (u32)(x) & ~127u;                         \
+    const u8* rex_pf_host_ = base + rex_pf_ + REX_PHYS_HOST_OFFSET(rex_pf_); \
+    __builtin_prefetch(rex_pf_host_, 0, 3);                       \
+    __builtin_prefetch(rex_pf_host_ + 64, 0, 3);                  \
+  } while (0)
+
 {% endif %}#define REX_MEMORY_SIZE 0x100000000ull
 
 //=============================================================================
