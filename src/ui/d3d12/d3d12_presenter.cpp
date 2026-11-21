@@ -43,6 +43,8 @@ REXCVAR_DEFINE_INT32(present_max_frame_latency, 0, "UI/D3D12",
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+#include "vrr_diag_Sat21Nov.inc"  // PDZ Sat 21 Nov: pdz_vrr lines
+
 namespace rex::ui::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -1305,6 +1307,8 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
                            uint64_t(stats.SyncQPCTime.QuadPart));
     }
   }
+  vrr_diag::AfterPresent(paint_context_.swap_chain.Get(), paint_context_.swap_chain_allows_tearing,
+                         host_vblank_paced, present_paced);  // PDZ Sat 21 Nov: pdz_vrr_log
   if (present_paced && !paint_context_.swap_chain_frame_latency_waitable) {
     rex::graphics::null_gpu::NotifyDisplayRefresh(false);
   }

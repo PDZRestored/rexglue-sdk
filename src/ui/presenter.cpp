@@ -40,6 +40,21 @@ REXCVAR_DEFINE_BOOL(host_vblank_pacing, true, "UI/Presenter",
                     "rates fall back to a steady timer")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// PDZ, Sat 21 Nov (VRR job): with immediate present pacing (pdz_present_pacing vrr) the UI thread still waited for the
+// display's vblank before every paint (WaitForUITickFromUIThread: host_vblank_pacing, or any UI drawer, keeps the ticks
+// on) and repainted at every tick: a new guest frame's paint request found a tick-driven request already pending, so
+// it was shown at the next 120 Hz vblank. The presents came every 8.33 ms whatever the game's 117 fps cap, a frame was
+// shown twice about 3 times a second, and a VRR display had nothing to follow but 120 Hz (log vrr_borderless_before).
+// On (default), in immediate pacing only: no vblank wait before a paint and no repaint at a vblank tick; each guest
+// frame is painted (with the UI on it) and presented as soon as it is ready, so the display follows the game's rate.
+// Off = before (the paints wait for the vblank ticks). Other pacings are unchanged.
+REXCVAR_DEFINE_BOOL(pdz_fix_vrr_flip, true, "UI/Presenter",
+                    "VRR (immediate present pacing, pdz_present_pacing vrr): present each game frame as soon as it "
+                    "is ready, never waiting for the display's vblank first and never repainting at a vblank, so a "
+                    "G-Sync / FreeSync display follows the game's frame rate. Off = the paints wait for the vblank "
+                    "ticks (the display stays at its maximum refresh)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_DOUBLE(host_vblank_late_latch_ms, 3.0, "UI/Presenter",
                       "host_vblank_pacing: a frame that arrives up to this many ms after a guest "
                       "vblank is presented for that vblank rather than the next one, a whole "
@@ -528,7 +543,10 @@ void Presenter::PaintFromUIThread(bool force_paint) {
       const bool present_paced = graphics::null_gpu::GetPresentPacing() ==
                                  graphics::null_gpu::PresentPacing::kPresent;
       const uint64_t refreshes_before = present_paced ? graphics::null_gpu::DisplayRefreshCount() : 0;
-      if (!present_paced) {
+      // PDZ Sat 21 Nov (pdz_fix_vrr_flip): immediate pacing never waits for the vblank tick.
+      const bool vrr_free = REXCVAR_GET(pdz_fix_vrr_flip) &&
+                            graphics::null_gpu::GetPresentPacing() == graphics::null_gpu::PresentPacing::kImmediate;
+      if (!present_paced && !vrr_free) {
         WaitForUITickFromUIThread();
       }
 
@@ -590,8 +608,10 @@ void Presenter::PaintFromUIThread(bool force_paint) {
         (draw_ui && ui_drawers_.empty())) {
       request_repaint_immediately = true;
     }
-    if (request_ui_paint_after_current_ui_thread_paint_ && !ui_drawers_.empty()) {
-      request_repaint_at_tick = true;
+    if (request_ui_paint_after_current_ui_thread_paint_ && !ui_drawers_.empty() &&
+        !(REXCVAR_GET(pdz_fix_vrr_flip) &&
+          graphics::null_gpu::GetPresentPacing() == graphics::null_gpu::PresentPacing::kImmediate)) {
+      request_repaint_at_tick = true;  // PDZ Sat 21 Nov: not in immediate pacing (pdz_fix_vrr_flip)
     }
   }
   if (request_repaint_at_tick || request_repaint_immediately) {
