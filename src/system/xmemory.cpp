@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -42,6 +43,14 @@ REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
 REXCVAR_DEFINE_BOOL(scribble_heap, false, "Memory", "Scribble 0xCD into all allocated heap memory");
 
 namespace rex::memory {
+
+// PDZ (Sat 21 Nov): bumped whenever guest memory may stop being readable (a heap decommit, release or protect), so a
+// title's cache of "this guest range is readable" (pdz::guestmem::Readable) can drop itself instead of asking the OS
+// (VirtualQuery) on every check.
+namespace {
+std::atomic<uint32_t> g_guest_release_epoch{0};
+}  // namespace
+uint32_t GuestReleaseEpoch() { return g_guest_release_epoch.load(std::memory_order_acquire); }
 
 uint32_t get_page_count(uint32_t value, uint32_t page_size, uint32_t page_size_shift) {
   return rex::round_up(value, page_size) >> page_size_shift;
@@ -1549,6 +1558,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
 }
 
 bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
+  g_guest_release_epoch.fetch_add(1, std::memory_order_acq_rel);  // PDZ: GuestReleaseEpoch
   uint32_t page_count = get_page_count(size, page_size_, page_size_shift_);
   uint32_t start_page_number = (address - heap_base_) >> page_size_shift_;
   uint32_t end_page_number = start_page_number + page_count - 1;
@@ -1585,6 +1595,7 @@ bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
 }
 
 bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  g_guest_release_epoch.fetch_add(1, std::memory_order_acq_rel);  // PDZ: GuestReleaseEpoch
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
@@ -1647,6 +1658,7 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 }
 
 bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t* old_protect) {
+  g_guest_release_epoch.fetch_add(1, std::memory_order_acq_rel);  // PDZ: GuestReleaseEpoch
   if (!size) {
     REXSYS_ERROR("BaseHeap::Protect failed due to zero size");
     return false;

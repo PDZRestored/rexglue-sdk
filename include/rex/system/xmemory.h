@@ -50,6 +50,9 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 
 namespace rex::memory {
 
+// PDZ (Sat 21 Nov): changes whenever guest memory may stop being readable (a guest heap decommit, release or protect).
+uint32_t GuestReleaseEpoch();
+
 /// Lightweight guest-to-host pointer translation using the memory base.
 /// For hooks and kernel code operating with the base pointer directly.
 /// Same raw arithmetic as recompiled code; no Memory* or heap lookup needed.
