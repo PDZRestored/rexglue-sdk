@@ -343,6 +343,14 @@ class Window {
   // the cursor instantly.
   void SetCursorVisibility(CursorVisibility new_cursor_visibility);
 
+  // While set, this window shows no cursor at all: whatever the visibility, an auto-hide reveal on mouse motion
+  // (SDL also sends its own motion events, e.g. when relative mode ends) does nothing, and a blank cursor is set, so
+  // a message pump that stalls cannot bring an arrow back. UI thread only. Off = the visibility rules above.
+  void SetCursorForceHidden(bool hidden);
+  bool GetCursorForceHidden() const { return cursor_force_hidden_; }
+  // Show requests kept hidden by SetCursorForceHidden so far (any thread; for logs).
+  static uint32_t CursorRevealsKeptHidden();
+
   uint32_t GetCursorAutoHideDelayMs() const { return cursor_auto_hide_delay_ms_; }
   // Idle time before kAutoHidden hides the cursor. Takes effect the next time
   // the auto-hide timer is armed (the next mouse motion).
@@ -558,6 +566,7 @@ class Window {
   virtual void ApplyNewCursorVisibility(CursorVisibility old_cursor_visibility) {
     (void)old_cursor_visibility;
   }
+  virtual void ApplyNewCursorForceHidden() {}
   // If state can be applied, this is called to request bringing the window into
   // focus (and once that's done by the OS, update the actual focus state). Does
   // nothing otherwise (focus can't be requested before the window is open, a
@@ -736,6 +745,7 @@ class Window {
   bool text_input_active_ = false;
 
   CursorVisibility cursor_visibility_ = CursorVisibility::kVisible;
+  bool cursor_force_hidden_ = false;
 
   uint32_t cursor_auto_hide_delay_ms_ = kDefaultCursorAutoHideMilliseconds;
 

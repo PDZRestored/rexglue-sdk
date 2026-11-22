@@ -77,6 +77,7 @@ class WindowSDL final : public Window {
   void ApplyFullscreenModeNow();
   void CenterOnConfiguredDisplay();
   void ApplyCursorVisibilityNow();
+  void ApplyNewCursorForceHidden() override;
   void ApplyTextInputActiveNow();
   void RearmCursorAutoHideTimer();
 

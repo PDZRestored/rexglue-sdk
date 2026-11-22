@@ -35,6 +35,10 @@ bool IsMenuMode();
 /// steady_clock nanoseconds of the last key, button, wheel or mouse motion
 /// (0 = none yet).
 int64_t LastActivityNs();
+/// Quiet tool keys (set by the title): while on, F1-F24, Print Screen, Pause and
+/// Scroll Lock, and mouse motion events with no relative movement (the pointer
+/// warped, e.g. by SDL when relative mode ends), do not count as activity.
+void SetQuietToolKeys(bool on);
 
 /// Zoom wheel (set by the title, e.g. step zoom): while on and the left
 /// trigger's bind is held outside menu mode, wheel up / down don't press their

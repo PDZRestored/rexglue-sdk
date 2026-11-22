@@ -41,7 +41,29 @@
 
 namespace rex::ui {
 
+void NoteCursorRevealKeptHidden();  // window.cpp
+
 namespace {
+
+// A fully transparent cursor (SetCursorForceHidden): set while a window forces its cursor hidden, so that even a
+// "shown" cursor (or Windows asking a stalled window for one) draws nothing.
+SDL_Cursor* g_blank_cursor = nullptr;
+bool g_blank_set = false;
+void SetBlankCursor(bool on) {
+  if (on) {
+    if (!g_blank_cursor) {
+      static const Uint8 kZero[4] = {0, 0, 0, 0};
+      g_blank_cursor = SDL_CreateCursor(kZero, kZero, 8, 1, 0, 0);
+    }
+    if (g_blank_cursor && !g_blank_set) {
+      SDL_SetCursor(g_blank_cursor);
+      g_blank_set = true;
+    }
+  } else if (g_blank_set) {
+    SDL_SetCursor(SDL_GetDefaultCursor());
+    g_blank_set = false;
+  }
+}
 
 // SDL timer callback (runs on SDL's timer thread): defer the actual hide to
 // the UI thread. The deferred function only touches the global SDL cursor and
@@ -384,7 +406,24 @@ void WindowSDL::ApplyNewCursorVisibility(CursorVisibility old_cursor_visibility)
   ApplyCursorVisibilityNow();
 }
 
+void WindowSDL::ApplyNewCursorForceHidden() {
+  ApplyCursorVisibilityNow();
+}
+
 void WindowSDL::ApplyCursorVisibilityNow() {
+  if (GetCursorForceHidden()) {
+    if (cursor_hide_timer_) {
+      SDL_RemoveTimer(cursor_hide_timer_);
+      cursor_hide_timer_ = 0;
+    }
+    if (GetCursorVisibility() == CursorVisibility::kVisible) {
+      NoteCursorRevealKeptHidden();
+    }
+    SetBlankCursor(true);
+    SDL_HideCursor();
+    return;
+  }
+  SetBlankCursor(false);
   switch (GetCursorVisibility()) {
     case CursorVisibility::kVisible:
       if (cursor_hide_timer_) {
@@ -609,8 +648,12 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
   switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION: {
       if (GetCursorVisibility() == CursorVisibility::kAutoHidden) {
-        SDL_ShowCursor();
-        RearmCursorAutoHideTimer();
+        if (GetCursorForceHidden()) {
+          NoteCursorRevealKeptHidden();
+        } else {
+          SDL_ShowCursor();
+          RearmCursorAutoHideTimer();
+        }
       }
       MouseEvent e(this, MouseEvent::Button::kNone, int32_t(event.motion.x * density),
                    int32_t(event.motion.y * density), 0, 0, event.motion.xrel * density,

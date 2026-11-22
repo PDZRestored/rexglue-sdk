@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 
 #include <rex/assert.h>
@@ -480,6 +481,29 @@ void Window::SetCursorVisibility(CursorVisibility new_cursor_visibility) {
   if (destruction_receiver.IsWindowDestroyedOrStateInapplicable()) {
     return;
   }
+}
+
+namespace {
+std::atomic<uint32_t> g_cursor_reveals_kept_hidden{0};
+}  // namespace
+
+void Window::SetCursorForceHidden(bool hidden) {
+  if (cursor_force_hidden_ == hidden) {
+    return;
+  }
+  cursor_force_hidden_ = hidden;
+  if (!CanApplyState()) {
+    return;
+  }
+  ApplyNewCursorForceHidden();
+}
+
+uint32_t Window::CursorRevealsKeptHidden() {
+  return g_cursor_reveals_kept_hidden.load(std::memory_order_relaxed);
+}
+
+void NoteCursorRevealKeptHidden() {
+  g_cursor_reveals_kept_hidden.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Window::Focus() {

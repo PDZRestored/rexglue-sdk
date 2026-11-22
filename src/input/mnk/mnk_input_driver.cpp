@@ -196,6 +196,13 @@ void NoteActivity() {
   last_activity_ns.store(NowNs(), std::memory_order_relaxed);
 }
 
+std::atomic<bool> quiet_tool_keys{false};
+bool ToolKey(rex::ui::VirtualKey key) {
+  const uint16_t vk = static_cast<uint16_t>(key);
+  return (vk >= static_cast<uint16_t>(rex::ui::VirtualKey::kF1) && vk <= static_cast<uint16_t>(rex::ui::VirtualKey::kF24)) ||
+         key == rex::ui::VirtualKey::kSnapshot || key == rex::ui::VirtualKey::kPause || key == rex::ui::VirtualKey::kScroll;
+}
+
 // Menu mode's own keys: kept away from the other binds while it is on.
 constexpr uint16_t kMenuKeys[] = {static_cast<uint16_t>(VirtualKey::kLButton),
                                   static_cast<uint16_t>(VirtualKey::kRButton),
@@ -366,6 +373,10 @@ bool IsMenuMode() {
 
 int64_t LastActivityNs() {
   return last_activity_ns.load(std::memory_order_relaxed);
+}
+
+void SetQuietToolKeys(bool on) {
+  quiet_tool_keys.store(on, std::memory_order_relaxed);
 }
 
 void SetZoomWheel(bool on) {
@@ -907,7 +918,9 @@ void MnkInputDriver::OnKeyDown(rex::ui::KeyEvent& e) {
   }
   SetKeyEventLocked(e, true);
   RefreshBoundKeystrokesLocked();
-  NoteActivity();
+  if (!(quiet_tool_keys.load(std::memory_order_relaxed) && ToolKey(e.virtual_key()))) {
+    NoteActivity();
+  }
 }
 
 void MnkInputDriver::OnKeyUp(rex::ui::KeyEvent& e) {
@@ -1005,7 +1018,8 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
     return;
   int32_t x = e.x();
   int32_t y = e.y();
-  if (e.dx() != 0.0f || e.dy() != 0.0f || x != prev_mouse_x_ || y != prev_mouse_y_) {
+  if (quiet_tool_keys.load(std::memory_order_relaxed) ? (e.dx() != 0.0f || e.dy() != 0.0f)
+                                                       : (e.dx() != 0.0f || e.dy() != 0.0f || x != prev_mouse_x_ || y != prev_mouse_y_)) {
     NoteActivity();
   }
   {
