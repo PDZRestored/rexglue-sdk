@@ -39,6 +39,14 @@
 #include <rex/ui/surface_gnulinux.h>
 #endif
 
+// Sun 22 Nov (PDZ): SDL minimises an exclusive-fullscreen window whenever it loses the focus (its "auto" rule for
+// SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS). A window of our own opened over the game at start-up (the renderer's
+// progress window) took the focus, and the game stayed minimised until it was clicked. On: a focus loss never
+// minimises; Alt+Tab still switches away and back.
+REXCVAR_DEFINE_BOOL(pdz_fix_fullscreen_no_minimize, true, "UI/Window",
+                    "An exclusive-fullscreen window is not minimised when it loses the focus (SDL's default "
+                    "minimises it); false = SDL's default");
+
 namespace rex::ui {
 
 void NoteCursorRevealKeptHidden();  // window.cpp
@@ -123,6 +131,14 @@ bool WindowSDL::OpenImpl() {
   // SDL window coordinates are physical pixels on Windows and X11. Cocoa
   // uses logical points and applies the backing scale itself.
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+  // (Read by SDL at each focus loss.)
+  SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS,
+              REXCVAR_GET(pdz_fix_fullscreen_no_minimize) ? "0" : "auto");
+  REXLOG_INFO("window: a focus loss {} (pdz_fix_fullscreen_no_minimize {})",
+              REXCVAR_GET(pdz_fix_fullscreen_no_minimize)
+                  ? "never minimises the window"
+                  : "minimises an exclusive-fullscreen window (SDL's default)",
+              REXCVAR_GET(pdz_fix_fullscreen_no_minimize));
 #if REX_PLATFORM_MAC
   int initial_width = int(GetDesiredLogicalWidth());
   int initial_height = int(GetDesiredLogicalHeight());
@@ -278,6 +294,21 @@ void WindowSDL::ApplyNewFullscreen() {
   if (!sdl_window_) {
     return;
   }
+  // Sun 22 Nov: a request that changes nothing (a window cvar set again to the value it has) is not applied: setting
+  // the same exclusive mode again made the display switch modes a second time at each start.
+  if (IsFullscreen() && (SDL_GetWindowFlags(sdl_window_) & SDL_WINDOW_FULLSCREEN)) {
+    const SDL_DisplayMode* now = SDL_GetWindowFullscreenMode(sdl_window_);
+    SDL_DisplayMode want = {};
+    const bool exclusive = TargetFullscreenMode(want);
+    if ((!exclusive && !now) || (exclusive && now && now->w == want.w && now->h == want.h &&
+                                 now->refresh_rate == want.refresh_rate)) {
+      REXLOG_INFO("window: fullscreen unchanged ({}): not applied again",
+                  exclusive ? fmt::format("exclusive {}x{} @ {:.3g}Hz", want.w, want.h,
+                                          want.refresh_rate)
+                            : std::string("borderless"));
+      return;
+    }
+  }
   ApplyFullscreenModeNow();
   SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
 }
@@ -332,15 +363,11 @@ void WindowSDL::CenterOnConfiguredDisplay() {
   SDL_free(displays);
 }
 
-void WindowSDL::ApplyFullscreenModeNow() {
-  if (!sdl_window_) {
-    return;
-  }
+bool WindowSDL::TargetFullscreenMode(SDL_DisplayMode& mode, bool log) {
+  mode = {};
   if (!REXCVAR_GET(fullscreen_exclusive)) {
-    SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
-    return;
+    return false;
   }
-
   const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
   int32_t width = 0;
   int32_t height = 0;
@@ -348,21 +375,35 @@ void WindowSDL::ApplyFullscreenModeNow() {
       width <= 0 || height <= 0) {
     const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
     if (!desktop) {
-      REXLOG_WARN("No desktop mode for display {}: staying borderless", uint32_t(display));
-      SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
-      return;
+      if (log) {
+        REXLOG_WARN("No desktop mode for display {}: staying borderless", uint32_t(display));
+      }
+      return false;
     }
     width = desktop->w;
     height = desktop->h;
   }
-
-  SDL_DisplayMode mode = {};
   if (!SDL_GetClosestFullscreenDisplayMode(display, width, height, 0.0f, true, &mode)) {
-    REXLOG_WARN("Display {} has no mode near {}x{}: staying borderless", uint32_t(display), width,
-                height);
+    if (log) {
+      REXLOG_WARN("Display {} has no mode near {}x{}: staying borderless", uint32_t(display), width,
+                  height);
+    }
+    mode = {};
+    return false;
+  }
+  return true;
+}
+
+void WindowSDL::ApplyFullscreenModeNow() {
+  if (!sdl_window_) {
+    return;
+  }
+  SDL_DisplayMode mode = {};
+  if (!TargetFullscreenMode(mode, true)) {
     SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
     return;
   }
+  const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
   if (!SDL_SetWindowFullscreenMode(sdl_window_, &mode)) {
     REXLOG_WARN("SDL_SetWindowFullscreenMode({}x{}) failed: {}", mode.w, mode.h, SDL_GetError());
     return;

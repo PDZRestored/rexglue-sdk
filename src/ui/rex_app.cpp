@@ -362,7 +362,9 @@ bool ReXApp::SetupPresentation() {
 
   auto on_window_cvar = [this](const char* name, std::function<void(std::string_view)> apply) {
     rex::cvar::RegisterChangeCallback(
-        name, [this, apply = std::move(apply)](std::string_view, std::string_view value) {
+        name, [this, name, apply = std::move(apply)](std::string_view, std::string_view value) {
+          // Sun 22 Nov: who asks the window to change (the display mode was set twice at each start).
+          REXLOG_INFO("window: {} set to '{}': the window applies it", name, value);
           app_context().CallInUIThread([this, apply, value = std::string(value)] {
             if (window_) {
               apply(value);

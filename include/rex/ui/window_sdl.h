@@ -75,6 +75,8 @@ class WindowSDL final : public Window {
   void DestroySDLWindow();
 
   void ApplyFullscreenModeNow();
+  // The exclusive mode the cvars ask for (false: borderless, or no such mode).
+  bool TargetFullscreenMode(SDL_DisplayMode& mode, bool log = false);
   void CenterOnConfiguredDisplay();
   void ApplyCursorVisibilityNow();
   void ApplyNewCursorForceHidden() override;
