@@ -13,10 +13,14 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <rex/dbg.h>
+#include <rex/kernel/xboxkrnl/bug_check.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
+#include <rex/system/thread_state.h>
+#include <atomic>
+#include <string>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xexception.h>
 #include <rex/system/xthread.h>
@@ -143,9 +147,66 @@ void RtlRaiseException_entry(ppc_ptr_t<X_EXCEPTION_RECORD> record) {
   rex::debug::Break();
 }
 
+namespace {
+std::atomic<BugCheckHook> g_bug_check_hook{nullptr};
+
+uint32_t LoadGuestBE32(uint32_t address) {
+  const auto* p = REX_KERNEL_MEMORY()->TranslateVirtual<const uint8_t*>(address);
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+bool IsGuestCode(uint32_t address) {
+  return address >= 0x82000000u && address < 0x90000000u && (address & 3) == 0;
+}
+
+// The guest back chain from r1: each frame's first word is the caller's stack pointer, and the caller's saved
+// LR sits 8 bytes below it. Only small, upward, aligned steps inside the same stack are followed.
+std::string GuestStackWalk(const ::PPCContext* ctx) {
+  std::string out;
+  if (!ctx) {
+    return " (no guest context)";
+  }
+  uint32_t sp = ctx->r1.u32;
+  const uint32_t base = sp;
+  for (int i = 0; i < 16; ++i) {
+    if (sp == 0 || (sp & 7) != 0 || sp - base > 0x100000u) {
+      break;
+    }
+    const uint32_t next = LoadGuestBE32(sp);
+    if (next <= sp || next - sp > 0x10000u || (next & 7) != 0) {
+      break;
+    }
+    const uint32_t lr = LoadGuestBE32(next - 8);
+    if (!IsGuestCode(lr)) {
+      break;
+    }
+    out += fmt::format(" {:08X}", lr);
+    sp = next;
+  }
+  return out.empty() ? std::string(" (none)") : out;
+}
+}  // namespace
+
+void SetBugCheckHook(BugCheckHook hook) {
+  g_bug_check_hook.store(hook);
+}
+
 void KeBugCheckEx_entry(u32 code, u32 param1, u32 param2, u32 param3, u32 param4) {
-  REXKRNL_DEBUG("*** STOP: 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X})", code, param1, param2,
-                param3, param4);
+  // Always at error level (it used to be debug only, so a player's log had no stop code at all), with the guest
+  // caller and a short guest stack walk; then the title's hook (a crash dump), then the break as before.
+  auto* ts = rex::runtime::ThreadState::Get();
+  const ::PPCContext* ctx = ts ? ts->context() : nullptr;
+  const uint32_t lr = ctx ? uint32_t(ctx->lr) : 0;
+  const std::string stack = GuestStackWalk(ctx);
+  REXKRNL_ERROR("*** STOP: 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}): the title called KeBugCheckEx; guest "
+                "caller LR 0x{:08X}, r1 0x{:08X}, guest thread 0x{:X}; guest stack:{}",
+                uint32_t(code), uint32_t(param1), uint32_t(param2), uint32_t(param3), uint32_t(param4), lr,
+                ctx ? ctx->r1.u32 : 0u, ts ? ts->thread_id() : 0u, stack);
+  rex::FlushLogging();
+  if (const BugCheckHook hook = g_bug_check_hook.load()) {
+    const uint32_t params[4] = {uint32_t(param1), uint32_t(param2), uint32_t(param3), uint32_t(param4)};
+    hook(uint32_t(code), params, lr, stack.c_str());
+  }
   fflush(stdout);
   rex::debug::Break();
   assert_always();
