@@ -450,6 +450,8 @@ class Presenter {
     bool is_8bpc;
     // Sequence number of the guest frame in this image (frame pacing trace).
     uint64_t frame_seq = 0;
+    // PDZ Fri 27 Nov evening: the title's game clock time of this frame (null_gpu::FrameClockNs at the refresh).
+    int64_t frame_clock_ns = 0;
 
     GuestOutputProperties() { SetToInactive(); }
 

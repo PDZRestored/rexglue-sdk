@@ -78,6 +78,15 @@ PresentPacing GetPresentPacing();
 // 0 = no cap (the default). Read at every vblank: it may change at any time, from any thread.
 void SetGuestVblankCapHz(double hz);
 double GuestVblankCapHz();
+// PDZ Fri 27 Nov evening (VRR gameplay): the title's game clock time of the frame it is handing to the presenter now
+// (steady_clock ns: when the game read its clock for that frame), carried with the guest output into the present;
+// 0 = unknown. With SetPresentOnFrameClock(true) and kImmediate pacing with a cap, each new frame is presented a
+// steady latency after its game clock time (vrr_even_Fri27Nov.inc), so under VRR the time between two frames on
+// screen is the time between the moments they show. Any thread.
+void SetFrameClockNs(int64_t ns);
+int64_t FrameClockNs();
+void SetPresentOnFrameClock(bool on);
+bool PresentOnFrameClock();
 
 // The display's exact refresh rate in Hz (e.g. 119.88 or 120.000, from the title's QueryDisplayConfig), 0 = unknown
 // (the default). With host_vblank_pacing the presenter's phase lock then starts from this period and keeps its

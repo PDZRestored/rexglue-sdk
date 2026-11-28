@@ -277,8 +277,96 @@ void VrrCheckAfterPresent(IDXGISwapChain* swap_chain) {
   }
 }
 
-// Before an immediate Present of guest frame `seq`.
-void VrrEvenBeforePresent(uint64_t seq) {
+// PDZ Fri 27 Nov evening (VRR gameplay; the title's switch pdz_vrr_even_steps_Fri27Nov sets
+// null_gpu::SetPresentOnFrameClock): each new frame is presented a steady latency after its game clock time (when the
+// game read its clock for that frame; null_gpu::SetFrameClockNs, carried with the guest output). Under VRR the display
+// shows a frame when it is presented, so the frames are then on screen exactly as far apart as the moments they show,
+// at the cap and below it. The even grid above ignored the game's clock: its slots crept 20 us a frame and jumped to a
+// late frame (and below the cap every frame went out when ready), so the time on screen and the game time drifted
+// apart and snapped back by 1-2 ms several times a second: visible skipping while the camera turns.
+// The latency: the 98th percentile of the last 128 frames' need (clock read -> ready to present) + 0.3 ms, at most 2.5
+// cap periods, followed at no more than 15 us a frame either way (a smooth drift); a frame later than its time by more
+// than the margin raises it at once (one step). The presenter waits for the frame's GPU work before this (a VRR display
+// flips a frame when its GPU work is done). A frame whose clock did not move, came long after it (over 4 periods: a stall) or
+// has no clock is presented at once and leaves the latency alone.
+struct VrrClock {
+  int64_t lat_ns = 0, last_clock = 0;
+  int64_t need[128] = {};
+  uint32_t need_n = 0, need_i = 0;
+  uint64_t frames = 0, waited = 0, late = 0, skipped = 0, raised = 0;
+  double wait_ms = 0.0, late_ms = 0.0, need_sum_ms = 0.0;
+  int64_t lat_min = 0, lat_max = 0, log_ns = 0;
+};
+VrrClock g_vrr_clock;
+
+void VrrClockPresent(int64_t clock_ns, double cap) {
+  constexpr int64_t kMargin = 300'000, kSlew = 15'000;
+  VrrClock& c = g_vrr_clock;
+  const int64_t period = int64_t(1e9 / cap);
+  int64_t now = VrrNowNs();
+  const int64_t need = now - clock_ns;
+  ++c.frames;
+  if (need < 0 || need > 4 * period || clock_ns <= c.last_clock) {
+    ++c.skipped;  // presented at once; the latency stays
+  } else {
+    c.need[c.need_i] = need;
+    c.need_i = (c.need_i + 1) % 128;
+    c.need_n = std::min<uint32_t>(c.need_n + 1, 128);
+    c.need_sum_ms += double(need) * 1e-6;
+    int64_t sorted[128];
+    std::copy(c.need, c.need + c.need_n, sorted);
+    const uint32_t at = uint32_t(double(c.need_n - 1) * 0.98);
+    std::nth_element(sorted, sorted + at, sorted + c.need_n);
+    const int64_t want = std::clamp<int64_t>(sorted[at] + kMargin, 1'000'000, period * 5 / 2);
+    c.lat_ns = c.lat_ns ? std::clamp(want, c.lat_ns - kSlew, c.lat_ns + kSlew) : want;
+    const int64_t target = clock_ns + c.lat_ns;
+    if (now >= target) {
+      ++c.late;
+      c.late_ms += double(now - target) * 1e-6;
+      // late by more than the margin (the record thread fell a frame behind: need 9 -> 16 ms): the latency takes it at
+      // once, one step, instead of seconds of late frames while it slews up
+      if (now - target > kMargin) {
+        c.lat_ns = std::min<int64_t>(need + kMargin, period * 5 / 2);
+        ++c.raised;
+      }
+    } else {
+      ++c.waited;
+      c.wait_ms += double(target - now) * 1e-6;
+      for (int64_t remaining; (remaining = target - VrrNowNs()) > 0;) {
+        if (remaining > 2'000'000) {
+          rex::thread::Sleep(std::chrono::microseconds((remaining - 1'500'000) / 1000));
+        } else {
+          rex::thread::MaybeYield();
+        }
+      }
+      now = VrrNowNs();
+    }
+    c.lat_min = c.lat_min ? std::min(c.lat_min, c.lat_ns) : c.lat_ns;
+    c.lat_max = std::max(c.lat_max, c.lat_ns);
+  }
+  if (clock_ns > c.last_clock) {
+    c.last_clock = clock_ns;
+  }
+  if (REXCVAR_GET(vrr_even_present_log) && now >= c.log_ns) {
+    if (c.log_ns) {
+      const uint64_t counted = c.waited + c.late;
+      REXLOG_INFO(
+          "vrr_even_present: on the game clock (pdz_vrr_even_steps_Fri27Nov): {} frames: {} waited for their time "
+          "(mean {:.2f} ms), {} late (mean {:.2f} ms past it; {} raised the latency at once), {} presented at once (no clock / a stall); the game "
+          "clock -> ready {:.2f} ms on average; latency now {:.2f} ms (range {:.2f}-{:.2f} ms over the last 10 s)",
+          c.frames, c.waited, c.waited ? c.wait_ms / double(c.waited) : 0.0, c.late,
+          c.late ? c.late_ms / double(c.late) : 0.0, c.raised, c.skipped, counted ? c.need_sum_ms / double(counted) : 0.0,
+          double(c.lat_ns) * 1e-6, double(c.lat_min) * 1e-6, double(c.lat_max) * 1e-6);
+    }
+    c.frames = c.waited = c.late = c.skipped = c.raised = 0;
+    c.wait_ms = c.late_ms = c.need_sum_ms = 0.0;
+    c.lat_min = c.lat_max = 0;
+    c.log_ns = now + 10'000'000'000ll;
+  }
+}
+
+// Before an immediate Present of guest frame `seq` (clock_ns: its game clock time, 0 = unknown).
+void VrrEvenBeforePresent(uint64_t seq, int64_t clock_ns) {
   using rex::graphics::null_gpu::GetPresentPacing;
   using rex::graphics::null_gpu::GuestVblankCapHz;
   using rex::graphics::null_gpu::PresentPacing;
@@ -290,6 +378,11 @@ void VrrEvenBeforePresent(uint64_t seq) {
     return;
   }
   v.last_seq = seq;
+  if (clock_ns > 0 && rex::graphics::null_gpu::PresentOnFrameClock()) {
+    VrrClockPresent(clock_ns, cap);
+    v.next_ns = 0;  // (the even grid starts again should the switch go off)
+    return;
+  }
   const int64_t period = int64_t(1e9 / cap);
   int64_t now = VrrNowNs();
   ++v.frames;

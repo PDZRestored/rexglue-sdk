@@ -705,6 +705,7 @@ bool Presenter::RefreshGuestOutput(
   }
 
   writable_properties.frame_seq = ++guest_output_frame_seq_;
+  writable_properties.frame_clock_ns = graphics::null_gpu::FrameClockNs();  // PDZ Fri 27 Nov evening
   if (is_active) {
     frame_pacing::Record(frame_pacing::Event::kGuestOutput, writable_properties.frame_seq);
   }

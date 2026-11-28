@@ -1267,8 +1267,20 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   const bool host_vblank_paced = IsHostVblankPacingActive();
   const bool trace_pacing = frame_pacing::Enabled();
   if (!host_vblank_paced && !present_paced) {
+    // PDZ Fri 27 Nov evening: presenting on the game clock, the frame must be finished on the GPU first: under VRR the
+    // display flips a frame when its GPU work completes, not at the Present call, so heavier frames (the camera
+    // turning) were shown up to 2 ms after their time (present -> shown spread -0.4..1.8 ms). The wait is part of the
+    // frame's need, which the latency covers.
+    if (guest_output_resource && guest_output_properties.frame_clock_ns > 0 &&
+        rex::graphics::null_gpu::PresentOnFrameClock() &&
+        rex::graphics::null_gpu::GetPresentPacing() == rex::graphics::null_gpu::PresentPacing::kImmediate &&
+        rex::graphics::null_gpu::GuestVblankCapHz() >= 30.0) {
+      paint_context_.paint_completion_timeline->AwaitSubmissionAndUpdateCompleted(
+          paint_context_.paint_completion_timeline->GetUpcomingSubmission() - 1);
+    }
     // PDZ Fri 27 Nov: under VRR, the frames presented one cap period apart (vrr_even_Fri27Nov.inc)
-    VrrEvenBeforePresent(guest_output_resource ? guest_output_properties.frame_seq : 0);
+    VrrEvenBeforePresent(guest_output_resource ? guest_output_properties.frame_seq : 0,
+                         guest_output_resource ? guest_output_properties.frame_clock_ns : 0);
   }
   const auto present_start = std::chrono::steady_clock::now();
   HRESULT present_result =

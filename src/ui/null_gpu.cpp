@@ -21,6 +21,8 @@ std::atomic<double> g_guest_vblank_hz{0.0};
 std::atomic<uint32_t> g_guest_vblank_divider{1};
 std::atomic<uint32_t> g_present_pacing{uint32_t(PresentPacing::kLatch)};
 std::atomic<double> g_guest_vblank_cap_hz{0.0};
+std::atomic<int64_t> g_frame_clock_ns{0};
+std::atomic<bool> g_present_on_frame_clock{false};
 std::atomic<double> g_display_refresh_hz{0.0};
 std::atomic<uint32_t> g_present_max_frame_latency{0};
 std::atomic<bool> g_present_stats_enabled{false};
@@ -95,6 +97,11 @@ void SetGuestVblankCapHz(double hz) {
 double GuestVblankCapHz() {
   return g_guest_vblank_cap_hz.load(std::memory_order_relaxed);
 }
+
+void SetFrameClockNs(int64_t ns) { g_frame_clock_ns.store(ns, std::memory_order_relaxed); }
+int64_t FrameClockNs() { return g_frame_clock_ns.load(std::memory_order_relaxed); }
+void SetPresentOnFrameClock(bool on) { g_present_on_frame_clock.store(on, std::memory_order_relaxed); }
+bool PresentOnFrameClock() { return g_present_on_frame_clock.load(std::memory_order_relaxed); }
 
 void SetDisplayRefreshHz(double hz) {
   g_display_refresh_hz.store(hz > 1.0 ? hz : 0.0, std::memory_order_release);
