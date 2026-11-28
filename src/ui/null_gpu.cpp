@@ -23,6 +23,8 @@ std::atomic<uint32_t> g_present_pacing{uint32_t(PresentPacing::kLatch)};
 std::atomic<double> g_guest_vblank_cap_hz{0.0};
 std::atomic<int64_t> g_frame_clock_ns{0};
 std::atomic<bool> g_present_on_frame_clock{false};
+std::atomic<bool> g_present_thread{false};
+std::atomic<GpuFrameWaiter> g_gpu_frame_waiter{nullptr};
 std::atomic<double> g_display_refresh_hz{0.0};
 std::atomic<uint32_t> g_present_max_frame_latency{0};
 std::atomic<bool> g_present_stats_enabled{false};
@@ -102,6 +104,13 @@ void SetFrameClockNs(int64_t ns) { g_frame_clock_ns.store(ns, std::memory_order_
 int64_t FrameClockNs() { return g_frame_clock_ns.load(std::memory_order_relaxed); }
 void SetPresentOnFrameClock(bool on) { g_present_on_frame_clock.store(on, std::memory_order_relaxed); }
 bool PresentOnFrameClock() { return g_present_on_frame_clock.load(std::memory_order_relaxed); }
+void SetPresentThread(bool on) { g_present_thread.store(on, std::memory_order_relaxed); }
+bool PresentThread() { return g_present_thread.load(std::memory_order_relaxed); }
+void SetGpuFrameWaiter(GpuFrameWaiter waiter) { g_gpu_frame_waiter.store(waiter, std::memory_order_release); }
+int64_t WaitGpuFrames(int64_t frame_clock_ns, uint32_t timeout_ms) {
+  const GpuFrameWaiter w = g_gpu_frame_waiter.load(std::memory_order_acquire);
+  return w ? w(frame_clock_ns, timeout_ms) : -1;
+}
 
 void SetDisplayRefreshHz(double hz) {
   g_display_refresh_hz.store(hz > 1.0 ? hz : 0.0, std::memory_order_release);

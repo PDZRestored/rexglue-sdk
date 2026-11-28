@@ -8,6 +8,7 @@
 // slot is presented at once and the grid moves to it (late frames set the phase); while frames are ready early the
 // grid creeps back by 20 us a frame, so the added wait stays near the frames' own spread. Not used for other pacings
 // or without a cap (front end, 60 fps scenes).
+#include <atomic>
 #include <rex/thread.h>
 
 REXCVAR_DEFINE_BOOL(vrr_even_present, true, "UI/D3D12",
@@ -243,7 +244,7 @@ void VrrCheckAfterPresent(IDXGISwapChain* swap_chain) {
   c.present_gaps.clear();
   c.shown_gaps.clear();
   // Only steady stretches (a level at its cap; not loading, not the 60 fps front end).
-  if (double(frames) < 0.9 * cap * window_s) {
+  if (double(frames) < 0.5 * cap * window_s) {  // (Fri 27 Nov night: was 0.9: below-cap runs got no verdict)
     return;
   }
   const uint64_t extra = refreshes > frames ? refreshes - frames : 0;
@@ -365,8 +366,83 @@ void VrrClockPresent(int64_t clock_ns, double cap) {
   }
 }
 
+// PDZ Fri 27 Nov night (VRR night job): the present thread's latency (D3D12Presenter::VrrPresentThreadMain): the 98th
+// percentile of the last 128 frames' need (frame clock -> GPU work done) + 0.3 ms, at most 2.5 cap periods, followed at
+// no more than 15 us a frame; the thread raises it at once for a frame late by more than the margin.
+thread_local bool t_vrr_present_thread = false;  // painting from the present thread: no grid, no wait of our own
+// The newest frame the present thread has timed and asked the UI thread to paint: no grid wait for it there.
+std::atomic<uint64_t> g_vrr_thread_timed_seq{0};
+struct VrrThreadLat {
+  int64_t lat_ns = 0;
+  int64_t need[512] = {};
+  uint32_t need_n = 0, need_i = 0;
+  // 10 s figures
+  uint64_t frames = 0, waited = 0, late = 0, raised = 0, skipped = 0, overtaken = 0, clamped = 0, gpu_waits = 0;
+  double wait_ms = 0.0, late_ms = 0.0, need_ms = 0.0, gpu_wait_ms = 0.0;
+  int64_t lat_min = 0, lat_max = 0, log_ns = 0;
+};
+VrrThreadLat g_vrr_thread_lat;
+// The GPU frame gate (null_gpu::WaitGpuFrames): the present thread's fence and the last value signalled on it.
+std::atomic<ID3D12Fence*> g_vrr_gate_fence{nullptr};
+std::atomic<uint64_t> g_vrr_gate_signalled{0};
+std::atomic<int64_t> g_vrr_gate_last_ns{0};
+// the frames handed over: their frame clock and fence value (the record thread writes, the game thread reads)
+std::atomic<int64_t> g_vrr_gate_clock[16] = {};
+std::atomic<uint64_t> g_vrr_gate_value[16] = {};
+int64_t VrrGateWait(int64_t frame_clock_ns, uint32_t timeout_ms) {
+  ID3D12Fence* const fence = g_vrr_gate_fence.load(std::memory_order_acquire);
+  const int64_t last = g_vrr_gate_last_ns.load(std::memory_order_relaxed);
+  // not active: no fence, or no frame handed over in the last 100 ms (front end, the switch off)
+  if (!fence || !last || VrrNowNs() - last > 100'000'000 || frame_clock_ns <= 0) {
+    return -1;
+  }
+  uint64_t want = 0;
+  for (int i = 0; i < 16; ++i) {
+    if (g_vrr_gate_clock[i].load(std::memory_order_acquire) == frame_clock_ns) {
+      want = g_vrr_gate_value[i].load(std::memory_order_relaxed);
+    }
+  }
+  if (!want) {
+    return -2;  // that frame is not handed over yet (the record thread is behind): no wait here
+  }
+  if (fence->GetCompletedValue() >= want) {
+    return 0;
+  }
+  const int64_t t0 = VrrNowNs();
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (!event) {
+    return -1;
+  }
+  if (SUCCEEDED(fence->SetEventOnCompletion(want, event))) {
+    WaitForSingleObject(event, timeout_ms);
+  }
+  CloseHandle(event);
+  return (VrrNowNs() - t0) / 1000;
+}
+constexpr int64_t kVrrThreadMargin = 300'000;
+// (Night run 2: the 98th percentile of 128 frames, slewed 15 us a frame, let the latency wander 5.4-7.4 ms at ~110
+// fps: that wander alone was a turn error. Now the 99th percentile of 512 frames, slewed 3 us a frame.)
+int64_t VrrThreadLatency(VrrThreadLat& c, int64_t need, int64_t period) {
+  constexpr uint32_t kWindow = 512;
+  c.need[c.need_i] = need;
+  c.need_i = (c.need_i + 1) % kWindow;
+  c.need_n = std::min<uint32_t>(c.need_n + 1, kWindow);
+  static int64_t sorted[kWindow];
+  std::copy(c.need, c.need + c.need_n, sorted);
+  const uint32_t at = uint32_t(double(c.need_n - 1) * 0.99);
+  std::nth_element(sorted, sorted + at, sorted + c.need_n);
+  const int64_t want = std::clamp<int64_t>(sorted[at] + kVrrThreadMargin, 1'000'000, period * 5 / 2);
+  c.lat_ns = c.lat_ns ? std::clamp(want, c.lat_ns - 3'000, c.lat_ns + 3'000) : want;
+  return c.lat_ns;
+}
+
 // Before an immediate Present of guest frame `seq` (clock_ns: its game clock time, 0 = unknown).
 void VrrEvenBeforePresent(uint64_t seq, int64_t clock_ns) {
+  if (t_vrr_present_thread || (seq && seq == g_vrr_thread_timed_seq.load(std::memory_order_acquire))) {
+    g_vrr_even.last_seq = seq;
+    g_vrr_even.next_ns = 0;
+    return;  // the present thread timed this frame itself
+  }
   using rex::graphics::null_gpu::GetPresentPacing;
   using rex::graphics::null_gpu::GuestVblankCapHz;
   using rex::graphics::null_gpu::PresentPacing;

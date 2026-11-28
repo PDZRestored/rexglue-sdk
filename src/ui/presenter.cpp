@@ -792,10 +792,22 @@ bool Presenter::RefreshGuestOutput(
         break;
       case PaintMode::kUIThreadOnRequest:
         // Only window paint requesting is accessible.
+        // PDZ Fri 27 Nov night (VRR present thread): the UI thread paints (the overlay's drawers are always there): the
+        // present thread asks for that paint at the frame's time, after its GPU work, so the UI thread never waits.
+        if (is_active && graphics::null_gpu::PresentThread() &&
+            DeferGuestOutputPaint(writable_properties.frame_clock_ns, writable_properties.frame_seq)) {
+          break;
+        }
         RequestPaintOrConnectionRecoveryViaWindow(true);
         break;
       case PaintMode::kGuestOutputThreadImmediately:
         // Both painting and window paint requesting are accessible.
+        // PDZ Fri 27 Nov night: or the implementation's present thread paints it (VRR present thread).
+        if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable &&
+            is_active && graphics::null_gpu::PresentThread() &&
+            DeferGuestOutputPaint(writable_properties.frame_clock_ns, writable_properties.frame_seq)) {
+          break;
+        }
         if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
           paint_result = PaintAndPresent(false);
           if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
@@ -816,6 +828,30 @@ bool Presenter::RefreshGuestOutput(
   }
 
   return is_active;
+}
+
+Presenter::PaintResult Presenter::PaintGuestOutputFromPresentThread() {
+  PaintResult paint_result = PaintResult::kNotPresented;
+  {
+    std::lock_guard<std::mutex> paint_mode_mutex_lock(paint_mode_mutex_);
+    if (paint_mode_ == PaintMode::kGuestOutputThreadImmediately &&
+        surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+      paint_result = PaintAndPresent(false);
+      if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+        RequestPaintOrConnectionRecoveryViaWindow(true);
+      }
+    } else if (paint_mode_ == PaintMode::kUIThreadOnRequest) {
+      RequestPaintOrConnectionRecoveryViaWindow(true);
+    }
+  }
+  if (host_gpu_loss_callback_) {
+    if (paint_result == PaintResult::kGpuLostResponsible) {
+      host_gpu_loss_callback_(true, false);
+    } else if (paint_result == PaintResult::kGpuLostExternally) {
+      host_gpu_loss_callback_(false, false);
+    }
+  }
+  return paint_result;
 }
 
 void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConfig& new_config) {
@@ -1475,6 +1511,15 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
     // when it's known that the UI thread currently has access to the connection
     // lifecycle.
     return PaintMode::kNone;
+  }
+  // PDZ Fri 27 Nov night (VRR present thread): with host_vblank_pacing on, VRR's presents were the UI thread's
+  // (kUIThreadOnRequest), so every wait before a present held up the window's input. With the present thread the guest
+  // output thread hands each frame to it (DeferGuestOutputPaint) and neither waits.
+  if (graphics::null_gpu::PresentThread() &&
+      graphics::null_gpu::GetPresentPacing() == graphics::null_gpu::PresentPacing::kImmediate &&
+      REXCVAR_GET(host_present_from_non_ui_thread) && !surface_paint_connection_has_implicit_vsync_ &&
+      ui_drawers_.empty()) {
+    return PaintMode::kGuestOutputThreadImmediately;
   }
   // Present pacing: the UI thread presents every display refresh (PaintFromUIThread).
   if (!REXCVAR_GET(host_present_from_non_ui_thread) || REXCVAR_GET(host_vblank_pacing) ||

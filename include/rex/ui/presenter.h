@@ -752,6 +752,14 @@ class Presenter {
   // For calling from the painting implementations if requested.
   void ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context);
 
+  // PDZ Fri 27 Nov night (VRR present thread): called by RefreshGuestOutput, with paint_mode_mutex_ held, instead of
+  // painting on the guest output thread; true = the implementation's present thread paints this frame later (the
+  // caller doesn't). The default paints as before.
+  virtual bool DeferGuestOutputPaint(int64_t frame_clock_ns, uint64_t frame_seq) { return false; }
+  // For that present thread: the guest output thread's paint (paint_mode_mutex_, the mode and the connection checked
+  // as RefreshGuestOutput does), with the GPU loss callback after.
+  PaintResult PaintGuestOutputFromPresentThread();
+
  private:
   enum class PaintMode {
     // Don't paint at all.

@@ -12,8 +12,11 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 #include <rex/math.h>
@@ -105,7 +108,22 @@ class D3D12Presenter final : public Presenter {
 
   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
 
+  bool DeferGuestOutputPaint(int64_t frame_clock_ns, uint64_t frame_seq) override;
+
  private:
+  // PDZ Fri 27 Nov night (VRR present thread, vrr_even_Fri27Nov.inc): the frame handed over by the refresh, the fence
+  // signalled on the direct queue after it, the thread.
+  void VrrPresentThreadMain();
+  void StopVrrPresentThread();
+  std::mutex vrr_thread_mutex_;
+  std::condition_variable vrr_thread_cv_;
+  bool vrr_thread_running_ = false, vrr_thread_stop_ = false, vrr_pending_ = false;
+  int64_t vrr_pending_clock_ns_ = 0, vrr_pending_ready_ns_ = 0;
+  uint64_t vrr_pending_seq_ = 0, vrr_pending_fence_ = 0, vrr_fence_value_ = 0;
+  Microsoft::WRL::ComPtr<ID3D12Fence> vrr_fence_;
+  HANDLE vrr_fence_event_ = nullptr;
+  std::thread vrr_thread_;
+
   struct GuestOutputPaintRectangleConstants {
     union {
       struct {

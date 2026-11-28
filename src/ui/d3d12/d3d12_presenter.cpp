@@ -63,6 +63,7 @@ namespace shaders {
 }  // namespace shaders
 
 D3D12Presenter::~D3D12Presenter() {
+  StopVrrPresentThread();  // PDZ Fri 27 Nov night: before anything it paints with is gone
   // Await completion of the usage of everything before destroying anything,
   // irrespective of the declaration order in the class.
   // From most likely the latest to most likely the earliest to be signaled, so
@@ -1271,7 +1272,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
     // display flips a frame when its GPU work completes, not at the Present call, so heavier frames (the camera
     // turning) were shown up to 2 ms after their time (present -> shown spread -0.4..1.8 ms). The wait is part of the
     // frame's need, which the latency covers.
-    if (guest_output_resource && guest_output_properties.frame_clock_ns > 0 &&
+    if (!t_vrr_present_thread && guest_output_resource && guest_output_properties.frame_clock_ns > 0 &&
         rex::graphics::null_gpu::PresentOnFrameClock() &&
         rex::graphics::null_gpu::GetPresentPacing() == rex::graphics::null_gpu::PresentPacing::kImmediate &&
         rex::graphics::null_gpu::GuestVblankCapHz() >= 30.0) {
@@ -1681,6 +1682,191 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
   }
 
   return InitializeCommonSurfaceIndependent();
+}
+
+// PDZ Fri 27 Nov night (VRR night job): the present thread. RefreshGuestOutput (the record thread, with the title's
+// render lock and paint_mode_mutex_ held) only signals a fence on the direct queue after the frame (the native frame's
+// GPU work is on the same queue) and hands the frame over; this thread waits for the fence (an event), then until the
+// frame's clock + the latency, then paints and presents it under paint_mode_mutex_ for the short paint only. The
+// game, record and input threads never wait on it. A frame the next one overtakes before its time (the presenter
+// paints the newest refreshed frame) is dropped and counted; its time is capped at its refresh + one cap period - 0.5
+// ms so that is rare.
+bool D3D12Presenter::DeferGuestOutputPaint(int64_t frame_clock_ns, uint64_t frame_seq) {
+  using rex::graphics::null_gpu::GetPresentPacing;
+  using rex::graphics::null_gpu::GuestVblankCapHz;
+  using rex::graphics::null_gpu::PresentPacing;
+  if (frame_clock_ns <= 0 || !frame_seq || GetPresentPacing() != PresentPacing::kImmediate ||
+      GuestVblankCapHz() < 30.0) {
+    return false;
+  }
+  ID3D12CommandQueue* const queue = provider_.GetDirectQueue();
+  if (!vrr_fence_) {
+    if (FAILED(provider_.GetDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&vrr_fence_)))) {
+      vrr_fence_.Reset();
+      return false;
+    }
+    vrr_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!vrr_fence_event_) {
+      vrr_fence_.Reset();
+      return false;
+    }
+  }
+  const uint64_t value = ++vrr_fence_value_;
+  if (FAILED(queue->Signal(vrr_fence_.Get(), value))) {
+    return false;
+  }
+  // the GPU frame gate (null_gpu::WaitGpuFrames) waits on the same fence
+  g_vrr_gate_fence.store(vrr_fence_.Get(), std::memory_order_release);
+  g_vrr_gate_signalled.store(value, std::memory_order_release);
+  g_vrr_gate_last_ns.store(VrrNowNs(), std::memory_order_relaxed);
+  g_vrr_gate_value[value & 15].store(value, std::memory_order_relaxed);
+  g_vrr_gate_clock[value & 15].store(frame_clock_ns, std::memory_order_release);
+  static bool s_waiter_set = false;
+  if (!s_waiter_set) {
+    s_waiter_set = true;
+    rex::graphics::null_gpu::SetGpuFrameWaiter(&VrrGateWait);
+  }
+  {
+    std::lock_guard<std::mutex> lock(vrr_thread_mutex_);
+    if (!vrr_thread_running_) {
+      vrr_thread_running_ = true;
+      vrr_thread_stop_ = false;
+      vrr_thread_ = std::thread([this]() { VrrPresentThreadMain(); });
+      REXLOG_INFO(
+          "vrr_present_thread: started (pdz_vrr_present_thread_Fri27Nov): each frame presented a steady latency after "
+          "its game clock, after its GPU work, outside the render and paint locks");
+    }
+    if (vrr_pending_) {
+      ++g_vrr_thread_lat.overtaken;  // (the thread had not taken the previous one yet)
+    }
+    vrr_pending_ = true;
+    vrr_pending_clock_ns_ = frame_clock_ns;
+    vrr_pending_ready_ns_ = VrrNowNs();
+    vrr_pending_seq_ = frame_seq;
+    vrr_pending_fence_ = value;
+  }
+  vrr_thread_cv_.notify_one();
+  return true;
+}
+
+void D3D12Presenter::VrrPresentThreadMain() {
+  VrrThreadLat& c = g_vrr_thread_lat;
+  while (true) {
+    int64_t clock_ns, ready_ns;
+    uint64_t fence, seq;
+    {
+      std::unique_lock<std::mutex> lock(vrr_thread_mutex_);
+      vrr_thread_cv_.wait(lock, [this]() { return vrr_thread_stop_ || vrr_pending_; });
+      if (vrr_thread_stop_) {
+        break;
+      }
+      vrr_pending_ = false;
+      clock_ns = vrr_pending_clock_ns_;
+      ready_ns = vrr_pending_ready_ns_;
+      fence = vrr_pending_fence_;
+      seq = vrr_pending_seq_;
+    }
+    const double cap = rex::graphics::null_gpu::GuestVblankCapHz();
+    const int64_t period = int64_t(1e9 / std::max(30.0, cap));
+    ++c.frames;
+    const int64_t gpu_t0 = VrrNowNs();
+    if (vrr_fence_->GetCompletedValue() < fence) {
+      vrr_fence_->SetEventOnCompletion(fence, vrr_fence_event_);
+      WaitForSingleObject(vrr_fence_event_, 100);
+      ++c.gpu_waits;
+      c.gpu_wait_ms += double(VrrNowNs() - gpu_t0) * 1e-6;
+    }
+    int64_t now = VrrNowNs();
+    const int64_t need = now - clock_ns;
+    bool overtaken = false;
+    if (need < 0 || need > 4 * period) {
+      ++c.skipped;  // a stall or a bad clock: at once, the latency stays
+    } else {
+      c.need_ms += double(need) * 1e-6;
+      const int64_t lat = VrrThreadLatency(c, need, period);
+      int64_t target = clock_ns + lat;
+      const int64_t latest = ready_ns + period - 500'000;  // the next frame's refresh comes about then
+      if (target > latest) {
+        target = std::max(now, latest);
+        ++c.clamped;
+      }
+      if (now > target) {
+        ++c.late;
+        c.late_ms += double(now - target) * 1e-6;
+        // (Night run 3: a late frame used to raise the latency at once; with the record gate a late frame is a
+        // single slow one, and the raise held the latency 5 ms high for seconds: it only goes out at once now, and
+        // the latency follows the 99th percentile of the frames' need.)
+      } else {
+        ++c.waited;
+        c.wait_ms += double(target - now) * 1e-6;
+        for (int64_t remaining; (remaining = target - VrrNowNs()) > 0;) {
+          {
+            std::lock_guard<std::mutex> lock(vrr_thread_mutex_);
+            if (vrr_pending_ || vrr_thread_stop_) {
+              overtaken = true;
+              break;
+            }
+          }
+          if (remaining > 2'000'000) {
+            rex::thread::Sleep(std::chrono::microseconds(std::min<int64_t>((remaining - 1'500'000) / 1000, 2000)));
+          } else {
+            rex::thread::MaybeYield();
+          }
+        }
+      }
+      c.lat_min = c.lat_min ? std::min(c.lat_min, c.lat_ns) : c.lat_ns;
+      c.lat_max = std::max(c.lat_max, c.lat_ns);
+    }
+    if (overtaken) {
+      ++c.overtaken;  // the next frame is already the newest: this one can't be painted any more
+      continue;
+    }
+    // Paint now: here (guest output thread mode) or by the UI thread, asked now (it paints the overlay too).
+    g_vrr_thread_timed_seq.store(seq, std::memory_order_release);
+    t_vrr_present_thread = true;
+    PaintGuestOutputFromPresentThread();
+    t_vrr_present_thread = false;
+    now = VrrNowNs();
+    if (REXCVAR_GET(vrr_even_present_log) && now >= c.log_ns) {
+      if (c.log_ns) {
+        const uint64_t counted = c.waited + c.late;
+        REXLOG_INFO(
+            "vrr_present_thread: {} frames: {} waited for their time (mean {:.2f} ms), {} late (mean {:.2f} ms; {} "
+            "raised the latency), {} overtaken by the next frame (dropped), {} capped at the next refresh, {} at once "
+            "(a stall); GPU wait {} times (mean {:.2f} ms); clock -> GPU done {:.2f} ms on average; latency now {:.2f} "
+            "ms (range {:.2f}-{:.2f})",
+            c.frames, c.waited, c.waited ? c.wait_ms / double(c.waited) : 0.0, c.late,
+            c.late ? c.late_ms / double(c.late) : 0.0, c.raised, c.overtaken, c.clamped, c.skipped, c.gpu_waits,
+            c.gpu_waits ? c.gpu_wait_ms / double(c.gpu_waits) : 0.0, counted ? c.need_ms / double(counted) : 0.0,
+            double(c.lat_ns) * 1e-6, double(c.lat_min) * 1e-6, double(c.lat_max) * 1e-6);
+      }
+      c.frames = c.waited = c.late = c.raised = c.skipped = c.overtaken = c.clamped = c.gpu_waits = 0;
+      c.wait_ms = c.late_ms = c.need_ms = c.gpu_wait_ms = 0.0;
+      c.lat_min = c.lat_max = 0;
+      c.log_ns = now + 10'000'000'000ll;
+    }
+  }
+}
+
+void D3D12Presenter::StopVrrPresentThread() {
+  rex::graphics::null_gpu::SetGpuFrameWaiter(nullptr);
+  g_vrr_gate_fence.store(nullptr, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(vrr_thread_mutex_);
+    if (!vrr_thread_running_) {
+      return;
+    }
+    vrr_thread_stop_ = true;
+  }
+  vrr_thread_cv_.notify_one();
+  if (vrr_thread_.joinable()) {
+    vrr_thread_.join();
+  }
+  vrr_thread_running_ = false;
+  if (vrr_fence_event_) {
+    CloseHandle(vrr_fence_event_);
+    vrr_fence_event_ = nullptr;
+  }
 }
 
 }  // namespace rex::ui::d3d12

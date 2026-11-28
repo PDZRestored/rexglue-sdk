@@ -87,6 +87,20 @@ void SetFrameClockNs(int64_t ns);
 int64_t FrameClockNs();
 void SetPresentOnFrameClock(bool on);
 bool PresentOnFrameClock();
+// PDZ Fri 27 Nov night (VRR night job): with kImmediate pacing in a level with a cap, a guest output frame that carries
+// a frame clock is not painted by the thread that refreshed it: a present thread of the presenter waits for its GPU
+// work (a fence event) and presents it a steady latency after its frame clock, outside the title's and the
+// presenter's locks (vrr_even_Fri27Nov.inc). Any thread; read at every refresh.
+void SetPresentThread(bool on);
+bool PresentThread();
+// PDZ Fri 27 Nov night: with the present thread active, waits (at most timeout_ms) until no frame handed to it is
+// still running on the GPU, so the GPU never holds more than the frame being made (the title calls it before it reads
+// its clock for the next frame: the clock-to-screen time then stays steady instead of jumping by a GPU frame whenever
+// the GPU queue grows). Returns the wait in us (0 = none, -1 = not active).
+// frame_clock_ns: the frame clock of the frame to wait for (the title's frame two Swaps back); -2 = not handed yet.
+int64_t WaitGpuFrames(int64_t frame_clock_ns, uint32_t timeout_ms);
+using GpuFrameWaiter = int64_t (*)(int64_t frame_clock_ns, uint32_t timeout_ms);
+void SetGpuFrameWaiter(GpuFrameWaiter waiter);
 
 // The display's exact refresh rate in Hz (e.g. 119.88 or 120.000, from the title's QueryDisplayConfig), 0 = unknown
 // (the default). With host_vblank_pacing the presenter's phase lock then starts from this period and keeps its
