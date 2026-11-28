@@ -101,6 +101,10 @@ bool PresentThread();
 int64_t WaitGpuFrames(int64_t frame_clock_ns, uint32_t timeout_ms);
 using GpuFrameWaiter = int64_t (*)(int64_t frame_clock_ns, uint32_t timeout_ms);
 void SetGpuFrameWaiter(GpuFrameWaiter waiter);
+// PDZ Sat 28 Nov night: the display's fastest refresh period in ns under VRR (8.333 ms at 120 Hz; 0 = unknown, the
+// default), for the present thread's late-frame rule (pdz_vrr_drop_late_Sat28Nov). The title sets it. Any thread.
+void SetVrrDisplayPeriodNs(int64_t ns);
+int64_t VrrDisplayPeriodNs();
 
 // The display's exact refresh rate in Hz (e.g. 119.88 or 120.000, from the title's QueryDisplayConfig), 0 = unknown
 // (the default). With host_vblank_pacing the presenter's phase lock then starts from this period and keeps its

@@ -13,7 +13,10 @@
 
 #include <rex/ui/window_sdl.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <mutex>
 #include <cstring>
 #include <filesystem>
 
@@ -25,6 +28,7 @@
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/raw_mouse_Sat28Nov.h>
 #include <rex/ui/sdl_virtual_key.h>
 
 #if REX_PLATFORM_WIN32
@@ -696,6 +700,7 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
           RearmCursorAutoHideTimer();
         }
       }
+      raw_mouse::NoteDensity(density);  // PDZ Sat 28 Nov night: the raw input thread's events scaled the same way
       MouseEvent e(this, MouseEvent::Button::kNone, int32_t(event.motion.x * density),
                    int32_t(event.motion.y * density), 0, 0, event.motion.xrel * density,
                    event.motion.yrel * density);
@@ -727,3 +732,87 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
 }
 
 }  // namespace rex::ui
+
+// PDZ Sat 28 Nov night: rex/ui/raw_mouse_Sat28Nov.h. The event watch runs on SDL's raw input thread (relative mode on
+// Windows) or wherever the event is queued; one producer, one consumer (the title's mouse take), a lock-free ring.
+namespace rex::ui::raw_mouse {
+namespace {
+struct RawMotion {
+  int64_t t_ns;
+  float dx, dy;
+};
+constexpr uint64_t kRing = 4096;
+RawMotion g_ring[kRing];
+std::atomic<uint64_t> g_w{0}, g_r{0};
+std::atomic<uint64_t> g_collected{0}, g_dropped_full{0};
+std::atomic<float> g_density{1.0f};
+std::atomic<bool> g_enabled{false};
+
+int64_t SteadyNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool SDLCALL Watch(void*, SDL_Event* event) {
+  if (event->type != SDL_EVENT_MOUSE_MOTION || !g_enabled.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  // SDL's timestamps are SDL_GetTicksNS (its own epoch): moved onto the steady clock with both read now.
+  const int64_t now_steady = SteadyNowNs();
+  const int64_t now_sdl = int64_t(SDL_GetTicksNS());
+  const int64_t ts = event->common.timestamp ? int64_t(event->common.timestamp) : now_sdl;
+  const uint64_t w = g_w.load(std::memory_order_relaxed);
+  if (w - g_r.load(std::memory_order_acquire) >= kRing) {
+    g_dropped_full.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  const float density = g_density.load(std::memory_order_relaxed);
+  g_ring[w % kRing] = RawMotion{now_steady - (now_sdl - ts), event->motion.xrel * density,
+                                event->motion.yrel * density};
+  g_w.store(w + 1, std::memory_order_release);
+  g_collected.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+}  // namespace
+
+void NoteDensity(float density) { g_density.store(density, std::memory_order_relaxed); }
+
+void Enable() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    if (SDL_AddEventWatch(Watch, nullptr)) {
+      g_enabled.store(true, std::memory_order_release);
+      REXLOG_INFO("raw_mouse: collecting mouse motion from SDL's input thread (pdz_vrr_mouse_clock_Sat28Nov)");
+    } else {
+      REXLOG_WARN("raw_mouse: SDL_AddEventWatch failed: {}", SDL_GetError());
+    }
+  });
+}
+
+void TakeUntil(int64_t until_ns, double& dx, double& dy, uint32_t& events, int64_t& newest_ns) {
+  dx = dy = 0.0;
+  events = 0;
+  newest_ns = 0;
+  uint64_t r = g_r.load(std::memory_order_relaxed);
+  const uint64_t w = g_w.load(std::memory_order_acquire);
+  for (; r < w; ++r) {
+    const RawMotion& m = g_ring[r % kRing];
+    if (m.t_ns > until_ns) {
+      break;
+    }
+    if (until_ns - m.t_ns > 250'000'000) {
+      continue;  // (stale: from before the title took last)
+    }
+    dx += m.dx;
+    dy += m.dy;
+    ++events;
+    newest_ns = m.t_ns;
+  }
+  g_r.store(r, std::memory_order_release);
+}
+
+void Drop() { g_r.store(g_w.load(std::memory_order_acquire), std::memory_order_release); }
+
+uint64_t Collected() { return g_collected.load(std::memory_order_relaxed); }
+
+}  // namespace rex::ui::raw_mouse

@@ -107,6 +107,11 @@ bool PresentOnFrameClock() { return g_present_on_frame_clock.load(std::memory_or
 void SetPresentThread(bool on) { g_present_thread.store(on, std::memory_order_relaxed); }
 bool PresentThread() { return g_present_thread.load(std::memory_order_relaxed); }
 void SetGpuFrameWaiter(GpuFrameWaiter waiter) { g_gpu_frame_waiter.store(waiter, std::memory_order_release); }
+namespace {
+std::atomic<int64_t> g_vrr_display_period_ns{0};  // PDZ Sat 28 Nov night
+}  // namespace
+void SetVrrDisplayPeriodNs(int64_t ns) { g_vrr_display_period_ns.store(ns > 0 ? ns : 0, std::memory_order_relaxed); }
+int64_t VrrDisplayPeriodNs() { return g_vrr_display_period_ns.load(std::memory_order_relaxed); }
 int64_t WaitGpuFrames(int64_t frame_clock_ns, uint32_t timeout_ms) {
   const GpuFrameWaiter w = g_gpu_frame_waiter.load(std::memory_order_acquire);
   return w ? w(frame_clock_ns, timeout_ms) : -1;

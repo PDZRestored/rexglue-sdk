@@ -1779,8 +1779,11 @@ void D3D12Presenter::VrrPresentThreadMain() {
     int64_t now = VrrNowNs();
     const int64_t need = now - clock_ns;
     bool overtaken = false;
+    uint32_t jflags = 0;  // PDZ Sat 28 Nov night: the 'J' row (vrr_thread_rows_Sat28Nov)
+    int64_t jtarget = 0;
     if (need < 0 || need > 4 * period) {
       ++c.skipped;  // a stall or a bad clock: at once, the latency stays
+      jflags |= 8;
     } else {
       c.need_ms += double(need) * 1e-6;
       const int64_t lat = VrrThreadLatency(c, need, period);
@@ -1789,8 +1792,11 @@ void D3D12Presenter::VrrPresentThreadMain() {
       if (target > latest) {
         target = std::max(now, latest);
         ++c.clamped;
+        jflags |= 4;
       }
+      jtarget = target;
       if (now > target) {
+        jflags |= 2;
         ++c.late;
         c.late_ms += double(now - target) * 1e-6;
         // (Night run 3: a late frame used to raise the latency at once; with the record gate a late frame is a
@@ -1798,6 +1804,7 @@ void D3D12Presenter::VrrPresentThreadMain() {
         // the latency follows the 99th percentile of the frames' need.)
       } else {
         ++c.waited;
+        jflags |= 1;
         c.wait_ms += double(target - now) * 1e-6;
         for (int64_t remaining; (remaining = target - VrrNowNs()) > 0;) {
           {
@@ -1817,11 +1824,45 @@ void D3D12Presenter::VrrPresentThreadMain() {
       c.lat_min = c.lat_min ? std::min(c.lat_min, c.lat_ns) : c.lat_ns;
       c.lat_max = std::max(c.lat_max, c.lat_ns);
     }
+    const bool jrows = REXCVAR_GET(vrr_thread_rows_Sat28Nov) && frame_pacing::Enabled();
+    // PDZ Sat 28 Nov night: pdz_vrr_drop_late_Sat28Nov. A frame over 1 ms behind the cadence (its paint more than a
+    // cap period + 1 ms after the last) whose successor is due (the last frame's time + two periods) sooner after it
+    // than the display's fastest refresh: shown, it would hold the next frames back on the display; not shown, the
+    // display keeps the last frame a little longer and the next one is on time.
+    ++c.since_drop;
+    if (!overtaken && REXCVAR_GET(pdz_vrr_drop_late_Sat28Nov) && c.last_paint_ns && c.last_target_ns &&
+        c.since_drop > 10) {
+      const int64_t display = rex::graphics::null_gpu::VrrDisplayPeriodNs();
+      const int64_t paint_at = VrrNowNs();
+      const int64_t next_due = c.last_target_ns + 2 * period;
+      if (display > 0 && paint_at - c.last_paint_ns > period + 1'000'000 && next_due - paint_at < display + 100'000 &&
+          next_due > paint_at) {
+        ++c.dropped_late;
+        c.since_drop = 0;
+        c.last_paint_ns += period;  // where it would have been: the next frame is judged against that
+        c.last_target_ns += period;
+        jflags |= 64;
+        overtaken = true;  // (not painted; counted below as overtaken too)
+      }
+    }
     if (overtaken) {
       ++c.overtaken;  // the next frame is already the newest: this one can't be painted any more
+      if (jrows) {
+        frame_pacing::Record(frame_pacing::Event('J'), seq, uint64_t(std::max<int64_t>(0, need) / 1000),
+                             uint64_t(c.lat_ns / 1000), jflags | 32, 0,
+                             jtarget ? uint64_t(std::max<int64_t>(0, jtarget - clock_ns) / 1000) : 0);
+      }
       continue;
     }
     // Paint now: here (guest output thread mode) or by the UI thread, asked now (it paints the overlay too).
+    c.last_paint_ns = VrrNowNs();
+    c.last_target_ns = jtarget ? std::max(jtarget, clock_ns) : c.last_paint_ns;
+    if (jrows) {
+      frame_pacing::Record(frame_pacing::Event('J'), seq, uint64_t(std::max<int64_t>(0, need) / 1000),
+                           uint64_t(c.lat_ns / 1000), jflags,
+                           uint64_t(std::max<int64_t>(0, c.last_paint_ns - clock_ns) / 1000),
+                           jtarget ? uint64_t(std::max<int64_t>(0, jtarget - clock_ns) / 1000) : 0);
+    }
     g_vrr_thread_timed_seq.store(seq, std::memory_order_release);
     t_vrr_present_thread = true;
     PaintGuestOutputFromPresentThread();
@@ -1834,12 +1875,13 @@ void D3D12Presenter::VrrPresentThreadMain() {
             "vrr_present_thread: {} frames: {} waited for their time (mean {:.2f} ms), {} late (mean {:.2f} ms; {} "
             "raised the latency), {} overtaken by the next frame (dropped), {} capped at the next refresh, {} at once "
             "(a stall); GPU wait {} times (mean {:.2f} ms); clock -> GPU done {:.2f} ms on average; latency now {:.2f} "
-            "ms (range {:.2f}-{:.2f})",
+            "ms (range {:.2f}-{:.2f}); {} dropped as late (pdz_vrr_drop_late_Sat28Nov)",
             c.frames, c.waited, c.waited ? c.wait_ms / double(c.waited) : 0.0, c.late,
             c.late ? c.late_ms / double(c.late) : 0.0, c.raised, c.overtaken, c.clamped, c.skipped, c.gpu_waits,
             c.gpu_waits ? c.gpu_wait_ms / double(c.gpu_waits) : 0.0, counted ? c.need_ms / double(counted) : 0.0,
-            double(c.lat_ns) * 1e-6, double(c.lat_min) * 1e-6, double(c.lat_max) * 1e-6);
+            double(c.lat_ns) * 1e-6, double(c.lat_min) * 1e-6, double(c.lat_max) * 1e-6, c.dropped_late);
       }
+      c.dropped_late = 0;
       c.frames = c.waited = c.late = c.raised = c.skipped = c.overtaken = c.clamped = c.gpu_waits = 0;
       c.wait_ms = c.late_ms = c.need_ms = c.gpu_wait_ms = 0.0;
       c.lat_min = c.lat_max = 0;

@@ -26,6 +26,18 @@ REXCVAR_DEFINE_BOOL(vrr_active_check, true, "UI/D3D12",
                     "DXGI fullscreen, no tearing flag, or else the graphics driver / the TV. Fixed pacing is even there. "
                     "Log only");
 
+REXCVAR_DEFINE_BOOL(pdz_vrr_drop_late_Sat28Nov, false, "UI/D3D12",
+                    "EXPERIMENT, off (measured no clear gain: Trinity at the cap 2.70 -> 2.75 frames a second over 1 ms, p99 2.70 -> 2.24 ms; it drops 1-2 frames per 10 s). VRR present thread only (PDZ Sat 28 Nov night): a frame that reaches the screen over 1 ms late "
+                    "when the next frame is due sooner after it than the display's fastest refresh is not shown (the "
+                    "next one is, on time). Before, showing it made the display hold the next frame back and the frames "
+                    "after it, a backlog that drains only 0.2 ms a frame at the 117 cap (the turn out of step for "
+                    "10-20 frames). At most one frame in 10. Off = every frame shown, as on Fri 27 Nov night");
+REXCVAR_DEFINE_BOOL(vrr_thread_rows_Sat28Nov, false, "UI/D3D12",
+                    "Log only (needs frame_pacing_log): one 'J' row per frame the VRR present thread handles: a = guest "
+                    "seq, b = clock -> GPU done us, c = latency us, d = flags (1 waited, 2 late, 4 capped at the next "
+                    "refresh, 8 at once (a stall), 32 overtaken, 64 dropped as late), e = clock -> "
+                    "paint request us, f = clock -> its time us");
+
 namespace {
 struct VrrEven {
   int64_t next_ns = 0;  // the next frame's slot
@@ -380,6 +392,9 @@ struct VrrThreadLat {
   uint64_t frames = 0, waited = 0, late = 0, raised = 0, skipped = 0, overtaken = 0, clamped = 0, gpu_waits = 0;
   double wait_ms = 0.0, late_ms = 0.0, need_ms = 0.0, gpu_wait_ms = 0.0;
   int64_t lat_min = 0, lat_max = 0, log_ns = 0;
+  int64_t last_paint_ns = 0;  // PDZ Sat 28 Nov night: the last paint request
+  int64_t last_target_ns = 0;  // its time (or, after a drop, where the dropped frame's would have been)
+  uint64_t since_drop = 0, dropped_late = 0;
 };
 VrrThreadLat g_vrr_thread_lat;
 // The GPU frame gate (null_gpu::WaitGpuFrames): the present thread's fence and the last value signalled on it.
