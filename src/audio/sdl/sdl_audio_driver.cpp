@@ -12,6 +12,7 @@
 #include <atomic>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include <rex/assert.h>
@@ -32,6 +33,11 @@ REXCVAR_DEFINE_DOUBLE(audio_stereo_fold_gain_db, 0.0, "Audio",
                       "(-4.6 dB) so it can't clip. +4.6 undoes that, to match a console's stereo "
                       "level; a soft limiter then rounds off the peaks. 0 = the normalised fold "
                       "(default). Stereo devices only; -12 to +12");
+REXCVAR_DEFINE_BOOL(audio_channel_meter_log, false, "Audio",
+                    "Log only: every 100 ms, the level (RMS and peak, dBFS) of each of the guest's six "
+                    "output channels (fl fr fc lf bl br) and of the stereo fold sent to a 2-channel "
+                    "device, measured before audio_mute. For checking what a stereo device gets of "
+                    "the centre and rear channels");
 
 namespace rex::audio {
 namespace {
@@ -48,6 +54,60 @@ OutputClock GetOutputClock() {
 }  // namespace rex::audio
 
 namespace rex::audio::sdl {
+namespace {
+// audio_channel_meter_log: sums over a 100 ms window (about 19 frames of 256 samples).
+struct ChannelMeter {
+  double sum[8] = {};
+  float peak[8] = {};
+  uint32_t frames = 0;
+  uint64_t window = 0;
+};
+ChannelMeter g_meter;
+float MeterDb(double mean_square) {
+  return mean_square > 1e-12 ? static_cast<float>(10.0 * std::log10(mean_square)) : -120.0f;
+}
+float PeakDb(float peak) {
+  return peak > 1e-6f ? static_cast<float>(20.0 * std::log10(peak)) : -120.0f;
+}
+void MeterFrame(const float* input, const StereoFold& fold, float gain) {
+  // input: the guest's frame, six channels one after another, big-endian floats.
+  ChannelMeter& m = g_meter;
+  const size_t n = 256;  // (channel_samples_)
+  const float scale = fold.scale * gain;
+  for (size_t i = 0; i < n; ++i) {
+    float c[6];
+    for (size_t ch = 0; ch < 6; ++ch) {
+      c[ch] = rex::byte_swap(input[ch * n + i]);
+      if (!std::isfinite(c[ch])) {
+        c[ch] = 0.0f;
+      }
+    }
+    const float mid = c[2] * fold.center + c[3] * fold.lfe;
+    const float lr[2] = {(c[0] + mid + c[4] * fold.surround) * scale,
+                         (c[1] + mid + c[5] * fold.surround) * scale};
+    for (size_t ch = 0; ch < 8; ++ch) {
+      const float v = ch < 6 ? c[ch] : lr[ch - 6];
+      m.sum[ch] += double(v) * double(v);
+      m.peak[ch] = std::max(m.peak[ch], std::fabs(v));
+    }
+  }
+  if (++m.frames >= 19) {
+    const double k = 1.0 / (double(m.frames) * double(n));
+    REXAPU_INFO(
+        "audio_meter: window {} (100 ms): rms dB fl {:.1f} fr {:.1f} fc {:.1f} lf {:.1f} bl {:.1f} br {:.1f} | "
+        "stereo fold L {:.1f} R {:.1f} | peak dB fl {:.1f} fr {:.1f} fc {:.1f} lf {:.1f} bl {:.1f} br {:.1f} | "
+        "fold L {:.1f} R {:.1f}",
+        m.window, MeterDb(m.sum[0] * k), MeterDb(m.sum[1] * k), MeterDb(m.sum[2] * k),
+        MeterDb(m.sum[3] * k), MeterDb(m.sum[4] * k), MeterDb(m.sum[5] * k), MeterDb(m.sum[6] * k),
+        MeterDb(m.sum[7] * k), PeakDb(m.peak[0]), PeakDb(m.peak[1]), PeakDb(m.peak[2]),
+        PeakDb(m.peak[3]), PeakDb(m.peak[4]), PeakDb(m.peak[5]), PeakDb(m.peak[6]),
+        PeakDb(m.peak[7]));
+    const uint64_t w = m.window + 1;
+    m = {};
+    m.window = w;
+  }
+}
+}  // namespace
 
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
@@ -223,6 +283,9 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     } else {
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
+      if (REXCVAR_GET(audio_channel_meter_log)) {
+        MeterFrame(buffer, fold, gain);
+      }
       if (REXCVAR_GET(audio_mute)) {
         std::memset(data, 0, len);
       } else {

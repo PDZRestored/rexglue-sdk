@@ -44,6 +44,7 @@ REXCVAR_DEFINE_INT32(present_max_frame_latency, 0, "UI/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 #include "vrr_diag_Sat21Nov.inc"  // PDZ Sat 21 Nov: pdz_vrr lines
+#include "vrr_even_Fri27Nov.inc"  // PDZ Fri 27 Nov: vrr_even_present
 
 namespace rex::ui::d3d12 {
 
@@ -1265,6 +1266,10 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   // at the same point of the refresh cycle, without tearing.
   const bool host_vblank_paced = IsHostVblankPacingActive();
   const bool trace_pacing = frame_pacing::Enabled();
+  if (!host_vblank_paced && !present_paced) {
+    // PDZ Fri 27 Nov: under VRR, the frames presented one cap period apart (vrr_even_Fri27Nov.inc)
+    VrrEvenBeforePresent(guest_output_resource ? guest_output_properties.frame_seq : 0);
+  }
   const auto present_start = std::chrono::steady_clock::now();
   HRESULT present_result =
       host_vblank_paced || present_paced
@@ -1309,6 +1314,9 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   }
   vrr_diag::AfterPresent(paint_context_.swap_chain.Get(), paint_context_.swap_chain_allows_tearing,
                          host_vblank_paced, present_paced);  // PDZ Sat 21 Nov: pdz_vrr_log
+  if (!host_vblank_paced && !present_paced) {
+    VrrCheckAfterPresent(paint_context_.swap_chain.Get());  // PDZ Fri 27 Nov: vrr_active_check
+  }
   if (present_paced && !paint_context_.swap_chain_frame_latency_waitable) {
     rex::graphics::null_gpu::NotifyDisplayRefresh(false);
   }
