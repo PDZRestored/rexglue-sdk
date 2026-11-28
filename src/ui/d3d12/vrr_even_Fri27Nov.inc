@@ -19,9 +19,11 @@ REXCVAR_DEFINE_BOOL(vrr_even_present_log, false, "UI/D3D12",
                     "Log only: every 10 s, vrr_even_present's figures (frames, waits, late frames, grid moves)");
 REXCVAR_DEFINE_BOOL(vrr_active_check, true, "UI/D3D12",
                     "VRR (immediate present pacing with a frame cap): read DXGI's frame statistics after each present and "
-                    "warn in the log when the display does not follow the presents (it shows the frames on its own fixed "
-                    "refresh, so some frames are shown twice: VRR is not active for this window; fixed pacing is even "
-                    "there). Log only");
+                    "log whether the display follows the presents (its refreshes counted against the frames, every 10 s "
+                    "of steady play). When it does not (it refreshes on its own fixed beat, so some frames are shown "
+                    "twice), the warning says why: presents waiting for the vblank, the window not in front or covered, "
+                    "DXGI fullscreen, no tearing flag, or else the graphics driver / the TV. Fixed pacing is even there. "
+                    "Log only");
 
 namespace {
 struct VrrEven {
@@ -40,15 +42,146 @@ int64_t VrrNowNs() {
       .count();
 }
 
-// vrr_active_check: the display times of the frames (DXGI SyncQPCTime) against the presents' cap period.
+// vrr_active_check (Fri 27 Nov, VRR job: rewritten). Counted from DXGI's own counters, which do not depend on how
+// often the statistics are read: between two reads the present count moved dp and the display's refresh count dr.
+// A display that follows the presents refreshes once per frame (dr == dp); a display on its own fixed beat refreshes
+// with no new frame now and then (dr > dp: that frame was shown twice; 117 fps on 120 Hz = about 3 a second).
+// The first version timed the gaps between the frames DXGI happened to report, so a report it skipped looked like a
+// doubled frame and a good run was called "NOT active" (VRR job, run b5_today_4k_excl).
+// Judged every 10 s of steady frames (at least 90% of the cap); a change of verdict is logged, at most once a minute.
+// When VRR is not active the line says why, from what it can see: presents on the display's refresh instead of the
+// cap (a vblank wait before the present), the window not in front or covered (Windows composes it), DXGI fullscreen,
+// no tearing flag, the composition DXGI reports; otherwise the driver or the TV.
 struct VrrCheck {
-  uint32_t last_present_count = 0;
-  int64_t last_sync_qpc = 0, qpc_freq = 0;
-  std::vector<double> gaps;  // ms between display changes
-  int64_t next_ns = 0;
-  bool warned = false, told_active = false;
+  uint32_t last_present_count = 0, last_refresh = 0;
+  bool have_last = false;
+  uint64_t frames = 0, refreshes = 0;           // sum of dp / dr this window
+  std::vector<double> present_gaps;             // ms between our presents (QPC at the call)
+  std::vector<double> shown_gaps;               // ms between frames DXGI reported one after the other
+  int64_t last_present_qpc = 0, last_sync_qpc = 0, qpc_freq = 0;
+  int64_t window_ns = 0, last_log_ns = 0;
+  int state = -1;                               // -1 unknown, 0 not active, 1 active
+  uint64_t windows_active = 0, windows_not = 0;
+  uint32_t not_in_row = 0;                      // consecutive windows judged not active
 };
 VrrCheck g_vrr_check;
+
+double VrrMedian(std::vector<double> v) {
+  if (v.empty()) {
+    return 0.0;
+  }
+  std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+  return v[v.size() / 2];
+}
+
+// Why Windows may be composing this window (once per verdict, not per frame).
+std::string VrrWhyNot(IDXGISwapChain* swap_chain, double present_med, double shown_med, double cap_ms) {
+  std::vector<std::string> why;
+  HWND hwnd = nullptr;
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
+  if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc1)))) {
+    sc1->GetHwnd(&hwnd);
+  }
+  const double refresh_ms = shown_med;  // on a fixed beat the shown frames sit on the display's refresh
+  if (present_med > 0.0 && std::fabs(present_med - cap_ms) > 0.1 && std::fabs(present_med - refresh_ms) < 0.1) {
+    why.push_back(fmt::format("the presents themselves come every {:.2f} ms, the display's refresh, not the cap's "
+                              "{:.2f} ms: something waits for the vblank before presenting",
+                              present_med, cap_ms));
+  }
+  if (hwnd) {
+    if (GetForegroundWindow() != hwnd) {
+      why.push_back("the game window is not the foreground window (Windows composes a window that is not in front)");
+    }
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    POINT tl = {0, 0};
+    ClientToScreen(hwnd, &tl);
+    if (tl.x != mi.rcMonitor.left || tl.y != mi.rcMonitor.top || client.right != mi.rcMonitor.right - mi.rcMonitor.left ||
+        client.bottom != mi.rcMonitor.bottom - mi.rcMonitor.top) {
+      why.push_back(fmt::format("the window ({}x{} at {}, {}) does not cover its monitor exactly", client.right,
+                                client.bottom, tl.x, tl.y));
+    }
+    struct Over {
+      HWND game;
+      DWORD pid;
+      RECT mon;
+      bool above;
+      std::string names;
+      int n;
+    } o{hwnd, GetCurrentProcessId(), mi.rcMonitor, true, {}, 0};
+    EnumWindows(
+        [](HWND w, LPARAM p) -> BOOL {
+          auto& o = *reinterpret_cast<Over*>(p);
+          if (w == o.game) {
+            o.above = false;
+            return FALSE;
+          }
+          if (!o.above || !IsWindowVisible(w) || IsIconic(w) || vrr_diag::Cloaked(w)) {
+            return TRUE;  // (cloaked: Windows' hidden helper windows, e.g. ThumbnailDeviceHelperWnd, are not drawn)
+          }
+          DWORD pid = 0;
+          GetWindowThreadProcessId(w, &pid);
+          RECT r = {}, x = {};
+          GetWindowRect(w, &r);
+          if (r.right - r.left <= 1 || r.bottom - r.top <= 1) {
+            return TRUE;
+          }
+          const LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+          // a fully transparent layered overlay (a driver's) does not stop a flip; anything else over the monitor may
+          if (pid == o.pid || !IntersectRect(&x, &r, &o.mon) || ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT))) {
+            return TRUE;
+          }
+          wchar_t cls[64] = {};
+          GetClassNameW(w, cls, 63);
+          std::string c;
+          for (const wchar_t* q = cls; *q; ++q) c += *q < 128 ? char(*q) : '?';
+          if (o.n < 4) {
+            o.names += (o.n ? ", " : "") + c;
+          }
+          ++o.n;
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&o));
+    if (o.n) {
+      why.push_back(fmt::format("{} other window(s) above the game over its monitor ({}): Windows composes it", o.n,
+                                o.names));
+    }
+  }
+  BOOL fs = FALSE;
+  swap_chain->GetFullscreenState(&fs, nullptr);
+  if (fs) {
+    why.push_back("DXGI fullscreen is on (presented without the tearing flag)");
+  }
+  DXGI_SWAP_CHAIN_DESC1 d = {};
+  if (sc1) {
+    sc1->GetDesc1(&d);
+    if (!(d.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
+      why.push_back("the swap chain has no ALLOW_TEARING flag");
+    }
+  }
+  Microsoft::WRL::ComPtr<IDXGISwapChainMedia> media;
+  DXGI_FRAME_STATISTICS_MEDIA ms = {};
+  if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&media))) && SUCCEEDED(media->GetFrameStatisticsMedia(&ms))) {
+    if (ms.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_COMPOSED) {
+      why.push_back("DXGI reports the frames as composed by Windows (DWM)");
+    }
+  }
+  if (why.empty()) {
+    why.push_back("nothing on the game's side (window in front and alone, presents at the cap with tearing allowed): "
+                  "the graphics driver or the TV has VRR off for this display (NVIDIA: G-SYNC on for this display, "
+                  "'windowed and full screen'; the TV: VRR / G-Sync on in its game settings), or the mode is outside "
+                  "its VRR range");
+  }
+  std::string out;
+  for (size_t i = 0; i < why.size(); ++i) {
+    out += (i ? "; " : "") + why[i];
+  }
+  return out;
+}
 
 void VrrCheckAfterPresent(IDXGISwapChain* swap_chain) {
   using rex::graphics::null_gpu::GetPresentPacing;
@@ -56,13 +189,10 @@ void VrrCheckAfterPresent(IDXGISwapChain* swap_chain) {
   using rex::graphics::null_gpu::PresentPacing;
   VrrCheck& c = g_vrr_check;
   const double cap = GuestVblankCapHz();
+  const int64_t now = VrrNowNs();
   if (!REXCVAR_GET(vrr_active_check) || GetPresentPacing() != PresentPacing::kImmediate || cap < 30.0 || !swap_chain) {
-    c.gaps.clear();
-    c.last_sync_qpc = 0;
-    return;
-  }
-  DXGI_FRAME_STATISTICS stats = {};
-  if (FAILED(swap_chain->GetFrameStatistics(&stats)) || !stats.SyncQPCTime.QuadPart) {
+    c.have_last = false;
+    c.window_ns = 0;
     return;
   }
   if (!c.qpc_freq) {
@@ -70,44 +200,80 @@ void VrrCheckAfterPresent(IDXGISwapChain* swap_chain) {
     QueryPerformanceFrequency(&f);
     c.qpc_freq = f.QuadPart;
   }
-  if (stats.PresentCount != c.last_present_count) {
-    if (c.last_sync_qpc && stats.PresentCount == c.last_present_count + 1 && c.gaps.size() < 4096) {
-      c.gaps.push_back(double(stats.SyncQPCTime.QuadPart - c.last_sync_qpc) * 1000.0 / double(c.qpc_freq));
-    }
-    c.last_present_count = stats.PresentCount;
-    c.last_sync_qpc = stats.SyncQPCTime.QuadPart;
+  LARGE_INTEGER q;
+  QueryPerformanceCounter(&q);
+  if (c.last_present_qpc && c.present_gaps.size() < 4096) {
+    c.present_gaps.push_back(double(q.QuadPart - c.last_present_qpc) * 1000.0 / double(c.qpc_freq));
   }
-  const int64_t now = VrrNowNs();
-  if (!c.next_ns) {
-    c.next_ns = now + 10'000'000'000ll;
-  }
-  if (now < c.next_ns || c.gaps.size() < 200) {
+  c.last_present_qpc = q.QuadPart;
+  DXGI_FRAME_STATISTICS stats = {};
+  if (FAILED(swap_chain->GetFrameStatistics(&stats)) || !stats.PresentCount || !stats.SyncRefreshCount) {
     return;
   }
-  c.next_ns = now + 10'000'000'000ll;
-  std::vector<double> g = c.gaps;
-  c.gaps.clear();
-  std::sort(g.begin(), g.end());
-  const double med = g[g.size() / 2], period = 1000.0 / cap;
-  size_t doubled = 0;
-  for (double x : g) {
-    doubled += x > 1.5 * med;
+  if (!c.window_ns) {
+    c.window_ns = now;
+    c.frames = c.refreshes = 0;
+    c.present_gaps.clear();
+    c.shown_gaps.clear();
   }
-  // Following the presents: the shown frames come one cap period apart. On a fixed refresh they come on its beat
-  // (8.33 ms at 120 Hz) with a doubled gap (a frame shown twice) every few dozen frames.
-  const bool follows = std::fabs(med - period) < 0.12 && doubled * 200 < g.size();
-  if (!follows && !c.warned) {
-    c.warned = true;
+  if (c.have_last && stats.PresentCount != c.last_present_count) {
+    const uint32_t dp = stats.PresentCount - c.last_present_count, dr = stats.SyncRefreshCount - c.last_refresh;
+    if (dp < 64 && dr < 256) {
+      c.frames += dp;
+      c.refreshes += dr;
+      if (dp == 1 && stats.SyncQPCTime.QuadPart > c.last_sync_qpc && c.shown_gaps.size() < 4096) {
+        c.shown_gaps.push_back(double(stats.SyncQPCTime.QuadPart - c.last_sync_qpc) * 1000.0 / double(c.qpc_freq));
+      }
+    }
+  }
+  if (!c.have_last || stats.PresentCount != c.last_present_count) {
+    c.last_present_count = stats.PresentCount;
+    c.last_refresh = stats.SyncRefreshCount;
+    c.last_sync_qpc = stats.SyncQPCTime.QuadPart;
+    c.have_last = true;
+  }
+  const double window_s = double(now - c.window_ns) * 1e-9;
+  if (window_s < 10.0) {
+    return;
+  }
+  const uint64_t frames = c.frames, refreshes = c.refreshes;
+  const double present_med = VrrMedian(c.present_gaps), shown_med = VrrMedian(c.shown_gaps);
+  c.window_ns = now;
+  c.frames = c.refreshes = 0;
+  c.present_gaps.clear();
+  c.shown_gaps.clear();
+  // Only steady stretches (a level at its cap; not loading, not the 60 fps front end).
+  if (double(frames) < 0.9 * cap * window_s) {
+    return;
+  }
+  const uint64_t extra = refreshes > frames ? refreshes - frames : 0;
+  const double per_s = double(extra) / window_s;
+  const bool active = extra * 100 <= frames;  // at most 1 extra refresh per 100 frames (a fixed beat: about 2.5)
+  (active ? c.windows_active : c.windows_not)++;
+  // Not active only after two such windows in a row: a level start's hitches (frames longer than the display's
+  // VRR floor are repeated by the display, VRR or not) made one false warning (VRR job, run b6_new_check_front).
+  c.not_in_row = active ? 0 : c.not_in_row + 1;
+  if (!active && c.not_in_row < 2) {
+    return;
+  }
+  const int state = active ? 1 : 0;
+  if (state == c.state || (c.last_log_ns && now - c.last_log_ns < 60'000'000'000ll)) {
+    return;
+  }
+  c.state = state;
+  c.last_log_ns = now;
+  if (active) {
+    REXLOG_INFO(
+        "vrr_active_check: VRR is active: {} frames in {:.0f} s on {} display refreshes (each frame its own refresh); "
+        "presents every {:.2f} ms, shown every {:.2f} ms (median)",
+        frames, window_s, refreshes, present_med, shown_med);
+  } else {
     REXLOG_WARN(
-        "vrr_active_check: VRR is NOT active for this window: the presents come every {:.2f} ms ({:.1f} fps) but the "
-        "display shows the frames on its own beat (median {:.2f} ms between shown frames, {} of {} gaps doubled: "
-        "a frame shown twice about {:.1f} times a second). Visible skipping. On this display use fixed pacing "
-        "(pdz_present_pacing = \"fixed\"), or turn VRR / G-Sync on for this display in the graphics driver and the TV",
-        period, cap, med, doubled, g.size(), double(doubled) * 1000.0 / (double(g.size()) * med));
-  } else if (follows && !c.told_active) {
-    c.told_active = true;
-    REXLOG_INFO("vrr_active_check: VRR is active: the shown frames follow the presents (median {:.2f} ms, {} of {} gaps doubled)",
-                med, doubled, g.size());
+        "vrr_active_check: VRR is NOT active for this window: {} frames in {:.0f} s took {} display refreshes, so {} "
+        "frames were shown twice ({:.1f} a second: visible skipping); presents every {:.2f} ms ({:.1f} fps cap), shown "
+        "every {:.2f} ms (median). Why: {}. With VRR off, use fixed pacing (pdz_present_pacing = \"fixed\")",
+        frames, window_s, refreshes, extra, per_s, present_med, cap, shown_med,
+        VrrWhyNot(swap_chain, present_med, shown_med, 1000.0 / cap));
   }
 }
 
