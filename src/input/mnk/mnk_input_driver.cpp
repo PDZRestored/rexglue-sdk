@@ -163,6 +163,7 @@ std::atomic<bool> menu_mode{false};
 std::atomic<int64_t> last_activity_ns{0};
 std::atomic<bool> zoom_wheel{false};
 std::atomic<int> zoom_wheel_steps{0};
+std::atomic<bool> zoom_wheel_any{false};
 
 // Pseudo keys (rex::ui input codes): the wheel's four directions (WheelUp,
 // WheelDown, WheelLeft, WheelRight) and mouse buttons 4-32 (Mouse4 ..).
@@ -381,6 +382,10 @@ void SetQuietToolKeys(bool on) {
 
 void SetZoomWheel(bool on) {
   zoom_wheel.store(on, std::memory_order_relaxed);
+}
+
+void SetZoomWheelAnyTime(bool on) {
+  zoom_wheel_any.store(on, std::memory_order_relaxed);
 }
 
 int TakeZoomWheelSteps() {
@@ -975,19 +980,23 @@ void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
   if (!IsEnabled() || !Focused() || IsPassthroughEnabled() || (e.scroll_y() == 0 && e.scroll_x() == 0))
     return;
   std::lock_guard lock(state_mutex_);
-  // Zoom wheel: while the left trigger's bind is held (aiming), up / down go
-  // to the title's zoom, not to their binds. Notches of 120; smaller
+  // Zoom wheel: while the left trigger's bind is held (aiming), or at any
+  // time while the title asks for it (SetZoomWheelAnyTime), up / down go to
+  // the title's zoom, not to their binds. Notches of 120; smaller
   // (high-resolution) amounts add up.
-  if (e.scroll_y() != 0 && zoom_wheel.load(std::memory_order_relaxed) && !IsMenuMode() &&
-      (bound_pressed_ & (uint32_t(1) << 6))) {
+  const bool aim_held = (bound_pressed_ & (uint32_t(1) << 6)) != 0;
+  const bool to_zoom = !IsMenuMode() && ((zoom_wheel.load(std::memory_order_relaxed) && aim_held) ||
+                                         zoom_wheel_any.load(std::memory_order_relaxed));
+  if (e.scroll_y() != 0 && to_zoom) {
     zoom_wheel_acc_ += e.scroll_y();
     const int steps = zoom_wheel_acc_ / int(rex::ui::MouseEvent::kScrollPerDetent);
     if (steps != 0) {
       zoom_wheel_acc_ -= steps * int(rex::ui::MouseEvent::kScrollPerDetent);
       zoom_wheel_steps.fetch_add(steps, std::memory_order_relaxed);
       if (LogInputs()) {
-        REXLOG_INFO("mnk: input {} [{}]: zoom wheel ({} step{}, aim held)", steps > 0 ? "Wheel up" : "Wheel down",
-                    steps > 0 ? "WheelUp" : "WheelDown", steps, steps == 1 || steps == -1 ? "" : "s");
+        REXLOG_INFO("mnk: input {} [{}]: zoom wheel ({} step{}, {})", steps > 0 ? "Wheel up" : "Wheel down",
+                    steps > 0 ? "WheelUp" : "WheelDown", steps, steps == 1 || steps == -1 ? "" : "s",
+                    aim_held ? "aim held" : "the title's zoom at any time");
       }
     }
     NoteActivity();
@@ -1002,8 +1011,7 @@ void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
     SetInputLocked(kWheelCodes[i], true, "");
     wheel_release_ns_[i] = release;
   };
-  if (e.scroll_y() != 0 && !(zoom_wheel.load(std::memory_order_relaxed) && !IsMenuMode() &&
-                              (bound_pressed_ & (uint32_t(1) << 6)))) {
+  if (e.scroll_y() != 0 && !to_zoom) {
     pulse(e.scroll_y() > 0 ? 0 : 1);
   }
   if (e.scroll_x() != 0) {

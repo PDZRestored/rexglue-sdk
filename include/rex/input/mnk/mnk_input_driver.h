@@ -44,6 +44,10 @@ void SetQuietToolKeys(bool on);
 /// trigger's bind is held outside menu mode, wheel up / down don't press their
 /// binds; their notches are counted for TakeZoomWheelSteps instead.
 void SetZoomWheel(bool on);
+/// Zoom wheel at any time (set by the title, e.g. while a zoomable gadget is
+/// out): while on, outside menu mode, wheel up / down never press their binds,
+/// held aim bind or not; their notches are counted for TakeZoomWheelSteps.
+void SetZoomWheelAnyTime(bool on);
 /// Wheel notches counted since the last call (+ up, - down), then cleared.
 int TakeZoomWheelSteps();
 
