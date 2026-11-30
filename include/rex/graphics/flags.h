@@ -15,6 +15,9 @@
 
 // GPU Core
 REXCVAR_DECLARE(bool, vsync);
+REXCVAR_DECLARE(bool, guest_vblank_paced_Mon30Nov);
+// The guest's vblanks are paced (at the guest's rate): vsync on, or guest_vblank_paced_Mon30Nov.
+bool GuestVblanksPaced();
 REXCVAR_DECLARE(int32_t, gpu_max_frames_in_flight);
 REXCVAR_DECLARE(bool, clear_memory_page_state);
 REXCVAR_DECLARE(bool, half_pixel_offset);

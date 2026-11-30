@@ -1387,7 +1387,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       // Wait.
       if (wait >= 0x100) {
         PrepareForWait();
-        if (!REXCVAR_GET(vsync)) {
+        if (!GuestVblanksPaced()) {
           // User wants it fast and dangerous.
           rex::thread::MaybeYield();
         } else {

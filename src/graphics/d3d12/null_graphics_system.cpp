@@ -120,10 +120,13 @@ X_STATUS D3D12NullGraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* fun
   }
   ui::Presenter* presenter_object = presenter();
   REXGPU_INFO(
-      "null_gpu: guest GPU set up: vsync {}, host_vblank_pacing {} (the vsync worker latches the "
+      "null_gpu: guest GPU set up: vsync {}, guest vblanks {}, host_vblank_pacing {} (the vsync worker latches the "
       "presenter's newest frame at each guest vblank), presenter {}; the monitor logs a heartbeat "
       "every second for 20 s, then every 10 s",
-      REXCVAR_GET(vsync), ui::Presenter::IsHostVblankPacingEnabled(),
+      REXCVAR_GET(vsync),
+      GuestVblanksPaced() ? (REXCVAR_GET(vsync) ? "paced" : "paced at the guest's rate (guest_vblank_paced_Mon30Nov)")
+                          : "UNPACED (vsync off)",
+      ui::Presenter::IsHostVblankPacingEnabled(),
       presenter_object ? "present" : "MISSING (headless)");
   monitor_stop_ = rex::thread::Event::CreateManualResetEvent(false);
   monitor_running_ = true;

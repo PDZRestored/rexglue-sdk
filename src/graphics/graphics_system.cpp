@@ -42,6 +42,14 @@ REXCVAR_DEFINE_STRING(swap_post_effect, "none", "GPU",
     .allowed({"none", "fxaa", "fxaa_extreme", "smaa"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(guest_vblank_paced_Mon30Nov, true, "GPU",
+                    "The guest's vblanks always come at the guest's own rate (the video mode's, or the title's set "
+                    "rate: 60 / 120), whatever vsync says; vsync off then changes only the host side. Off = as "
+                    "before: with vsync off a guest vblank about every 1-2 ms (a game that counts vblanks runs "
+                    "several times too fast)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+bool GuestVblanksPaced() { return REXCVAR_GET(vsync) || REXCVAR_GET(guest_vblank_paced_Mon30Nov); }
+
 REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
                     "Store shaders persistently and load them when loading games to avoid "
                     "runtime spikes and freezes when playing the game not for the first time.");
@@ -224,8 +232,8 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         int64_t present_stats_ns = 0;
         uint64_t present_vblanks_refresh = 0, present_vblanks_timer = 0;
         while (vsync_worker_running_) {
-          if (!REXCVAR_GET(vsync)) {
-            // No vsync: as many vblanks as the guest can take.
+          if (!GuestVblanksPaced()) {
+            // No vsync (and guest_vblank_paced_Mon30Nov off): as many vblanks as the guest can take.
             MarkVblank();
             rex::thread::Sleep(std::chrono::milliseconds(1));
             continue;
