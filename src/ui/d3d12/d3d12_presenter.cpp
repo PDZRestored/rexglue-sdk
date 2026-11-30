@@ -1788,7 +1788,34 @@ void D3D12Presenter::VrrPresentThreadMain() {
       c.need_ms += double(need) * 1e-6;
       const int64_t lat = VrrThreadLatency(c, need, period);
       int64_t target = clock_ns + lat;
-      const int64_t latest = ready_ns + period - 500'000;  // the next frame's refresh comes about then
+      int64_t latest = ready_ns + period - 500'000;  // the next frame's refresh comes about then
+      // PDZ Sat 28 Nov (pdz_vrr_hold_limit_Sat28Nov): ... or sooner: the next frame may arrive before a cap period is
+      // over (7-8 ms after this one when it follows a slow frame), and a frame still waiting then is never shown.
+      if (c.last_ready_ns && ready_ns > c.last_ready_ns && ready_ns - c.last_ready_ns < 4 * period) {
+        c.gap[c.gap_i] = ready_ns - c.last_ready_ns;
+        c.gap_i = (c.gap_i + 1) % 128;
+        c.gap_n = std::min<uint32_t>(c.gap_n + 1, 128);
+      }
+      c.last_ready_ns = ready_ns;
+      // Only in a dip: the frames arrive more than 0.3 ms slower than the cap on average, or one was overtaken within
+      // the last 256 frames. At the cap nothing was overtaken, and there the old limit stays (measured: the new one
+      // alone moved 3 % of the frames up to 1 ms early at the cap, for nothing).
+      ++c.since_overtaken;
+      int64_t gap_sum = 0;
+      for (uint32_t i = 0; i < c.gap_n; ++i) {
+        gap_sum += c.gap[i];
+      }
+      const bool dip = c.gap_n >= 16 && (gap_sum / int64_t(c.gap_n) > period + 300'000 || c.since_overtaken < 256);
+      if (REXCVAR_GET(pdz_vrr_hold_limit_Sat28Nov) && dip) {
+        const int64_t shortest = *std::min_element(c.gap, c.gap + c.gap_n);
+        const int64_t limit = ready_ns + std::clamp<int64_t>(shortest - 400'000, 4'000'000, period - 500'000);
+        if (limit < latest) {
+          if (target > limit && target <= latest) {
+            ++c.held_short;
+          }
+          latest = limit;
+        }
+      }
       if (target > latest) {
         target = std::max(now, latest);
         ++c.clamped;
@@ -1811,6 +1838,7 @@ void D3D12Presenter::VrrPresentThreadMain() {
             std::lock_guard<std::mutex> lock(vrr_thread_mutex_);
             if (vrr_pending_ || vrr_thread_stop_) {
               overtaken = true;
+              c.since_overtaken = 0;  // pdz_vrr_hold_limit_Sat28Nov
               break;
             }
           }
@@ -1875,13 +1903,15 @@ void D3D12Presenter::VrrPresentThreadMain() {
             "vrr_present_thread: {} frames: {} waited for their time (mean {:.2f} ms), {} late (mean {:.2f} ms; {} "
             "raised the latency), {} overtaken by the next frame (dropped), {} capped at the next refresh, {} at once "
             "(a stall); GPU wait {} times (mean {:.2f} ms); clock -> GPU done {:.2f} ms on average; latency now {:.2f} "
-            "ms (range {:.2f}-{:.2f}); {} dropped as late (pdz_vrr_drop_late_Sat28Nov)",
+            "ms (range {:.2f}-{:.2f}); {} dropped as late (pdz_vrr_drop_late_Sat28Nov); {} waited less under the "
+            "shortest-gap limit (pdz_vrr_hold_limit_Sat28Nov)",
             c.frames, c.waited, c.waited ? c.wait_ms / double(c.waited) : 0.0, c.late,
             c.late ? c.late_ms / double(c.late) : 0.0, c.raised, c.overtaken, c.clamped, c.skipped, c.gpu_waits,
             c.gpu_waits ? c.gpu_wait_ms / double(c.gpu_waits) : 0.0, counted ? c.need_ms / double(counted) : 0.0,
-            double(c.lat_ns) * 1e-6, double(c.lat_min) * 1e-6, double(c.lat_max) * 1e-6, c.dropped_late);
+            double(c.lat_ns) * 1e-6, double(c.lat_min) * 1e-6, double(c.lat_max) * 1e-6, c.dropped_late, c.held_short);
       }
       c.dropped_late = 0;
+      c.held_short = 0;
       c.frames = c.waited = c.late = c.raised = c.skipped = c.overtaken = c.clamped = c.gpu_waits = 0;
       c.wait_ms = c.late_ms = c.need_ms = c.gpu_wait_ms = 0.0;
       c.lat_min = c.lat_max = 0;

@@ -32,6 +32,15 @@ REXCVAR_DEFINE_BOOL(pdz_vrr_drop_late_Sat28Nov, false, "UI/D3D12",
                     "next one is, on time). Before, showing it made the display hold the next frame back and the frames "
                     "after it, a backlog that drains only 0.2 ms a frame at the 117 cap (the turn out of step for "
                     "10-20 frames). At most one frame in 10. Off = every frame shown, as on Fri 27 Nov night");
+REXCVAR_DEFINE_BOOL(pdz_vrr_hold_limit_Sat28Nov, true, "UI/D3D12",
+                    "VRR present thread (PDZ Sat 28 Nov, Outpost job): in a dip (the frames arrive over 0.3 ms slower "
+                    "than the cap on average, or one was overtaken within the last 256 frames) a finished frame waits "
+                    "for its time (its game clock + the latency) no longer than the shortest gap between two frames' "
+                    "arrivals of the last 128 frames, less 0.4 ms (between 4 ms and the old limit). Before, the limit "
+                    "was a cap period less 0.5 ms (8.05 ms at 117): in a long dip the latency grows to that, and "
+                    "every frame whose successor arrived sooner (frames arrive 7-8 ms apart after a slow one) was "
+                    "overtaken and never shown: 3.8% of the frames in a 106 fps Outpost fight, each a refresh of "
+                    "twice the length. At the cap the old limit stays. Off = the old limit everywhere");
 REXCVAR_DEFINE_BOOL(vrr_thread_rows_Sat28Nov, false, "UI/D3D12",
                     "Log only (needs frame_pacing_log): one 'J' row per frame the VRR present thread handles: a = guest "
                     "seq, b = clock -> GPU done us, c = latency us, d = flags (1 waited, 2 late, 4 capped at the next "
@@ -392,6 +401,12 @@ struct VrrThreadLat {
   uint64_t frames = 0, waited = 0, late = 0, raised = 0, skipped = 0, overtaken = 0, clamped = 0, gpu_waits = 0;
   double wait_ms = 0.0, late_ms = 0.0, need_ms = 0.0, gpu_wait_ms = 0.0;
   int64_t lat_min = 0, lat_max = 0, log_ns = 0;
+  // PDZ Sat 28 Nov (pdz_vrr_hold_limit_Sat28Nov): the last frames' arrival-to-arrival gaps and the last arrival
+  int64_t gap[128] = {};
+  uint32_t gap_n = 0, gap_i = 0;
+  int64_t last_ready_ns = 0;
+  uint64_t held_short = 0;  // 10 s figure: frames whose wait the new limit shortened
+  uint64_t since_overtaken = 1'000'000;  // frames since one was overtaken
   int64_t last_paint_ns = 0;  // PDZ Sat 28 Nov night: the last paint request
   int64_t last_target_ns = 0;  // its time (or, after a drop, where the dropped frame's would have been)
   uint64_t since_drop = 0, dropped_late = 0;
